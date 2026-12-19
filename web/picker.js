@@ -31,14 +31,14 @@
   const MODE_LABEL = { grep: "grep", files: "files", buffers: "buffers", lines: "行", diagnostics: "诊断", symbols: "符号" };
   // Tab / Ctrl+g 只在这两个模式生效（其余模式拦下按键但不做任何事）
   const SPECIAL_MODES = new Set(["grep", "files"]);
-  // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示）
+  // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示；dt 列最宽 15em，键串过长要缩写避免折行）
   const KEYS = [
     ["Ctrl+j / Ctrl+k、↑ / ↓", "列表移动（循环）"],
     ["Enter", "打开"],
     ["Esc", "关闭"],
     ["Tab / Shift+Tab", "切 grep ⇄ files", true],
     ["Ctrl+g", "显示 / 隐藏隐藏文件", true],
-    ["Ctrl+d / Ctrl+u / Ctrl+n / Ctrl+p / Ctrl+f / Ctrl+b", "预览滚动"],
+    ["Ctrl+u / d / n / p / f / b", "预览滚动（半屏）"],
     ["Ctrl+↑ / Ctrl+↓", "查询历史"],
     ["Ctrl+/", "帮助"],
     ["单击 / 双击", "选中 / 打开"],

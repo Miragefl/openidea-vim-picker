@@ -1,6 +1,6 @@
 # openidea-vim-picker
 
-A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search popup for [OpenIDEA](https://github.com/l0ng-ai/openidea): live regex grep over the project and a fuzzy file finder, results on the left and the file preview on the right, opened from your Vim leader mappings.
+A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search popup for [OpenIDEA](https://github.com/l0ng-ai/openidea): project-wide regex grep, fuzzy file finding, open editors (buffers), current-file lines (lines), diagnostics and workspace symbols (symbols), results on the left and a live preview on the right, opened from your Vim leader mappings.
 
 [中文说明](README.zh-CN.md)
 
@@ -11,6 +11,12 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 - `Enter` opens the match in the editor at the match column and closes the popup; `Esc` or a click outside closes it.
 - Honours `.gitignore`; hidden files are hidden by default and toggled with `Ctrl+g`; a `filesExclude` setting adds your own globs.
 - Everything runs inside the plugin's WASM on top of OpenIDEA's built-in search — no `rg` / `fzf` binaries needed.
+- `<leader>,` — **buffers**: your open editors in tab order; unsaved ones are marked `●`, the active one is marked "current"; the preview uses the editor's live content; `Enter` switches to it without moving the cursor.
+- `<leader>sw` — **cursor word / selection grep**: in normal mode it takes the word under the cursor and matches whole words (the footer shows "whole word"); in visual mode it takes the selected text and searches it literally; the prefilled query stays editable.
+- `<leader>sb` — **lines**: fuzzy search over the lines of the current file; `Enter` jumps to the first match column on that line.
+- `<leader>sd` / `<leader>sD` — **diagnostics**: workspace / current-file Problems, sorted by error > warning > info > hint, then by path and line.
+- `<leader>sS` — **symbols**: fuzzy search over the workspace symbols from the host's index.
+- `<leader>sR` — **resume**: reopens the popup you just closed exactly as it was (mode, query, results, active row).
 
 ## Requirements
 
@@ -24,40 +30,51 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 
 1. Download `viscum.picker-<version>.oiplugin` from [Releases](https://github.com/Miragefl/openidea-vim-picker/releases).
 2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → pick the `.oiplugin` → accept. The package is unsigned, so the install page says so.
-3. Grant the two low-risk capabilities (`project.read`, `storage`) → **Reload**, then add the mappings below.
+3. Grant the required `project.read` and `storage` capabilities plus the optional `editor.read` (declining the optional one keeps grep, files and current-file diagnostics working; buffers, lines and cursor-word grep will ask for the grant) → **Reload**, then add the mappings below. Upgrading from 0.1.0 to 0.2.0, the IDE asks once about the new optional capability.
 
 ### From source
 
 ```sh
 git clone https://github.com/Miragefl/openidea-vim-picker
 cd openidea-vim-picker
-cargo test                # optional: 75 tests against the SDK's mock host
+cargo test                # optional: 153 tests against the SDK's mock host
 openidea-plugin build     # → dist/plugin.wasm
 openidea-plugin link      # load this folder in the IDE
 ```
 
-In OpenIDEA: **Settings › Plugins** → enable *Vim Picker* → grant the two low-risk capabilities (`project.read`, `storage`) → **Reload**.
+In OpenIDEA: **Settings › Plugins** → enable *Vim Picker* → grant the required `project.read` and `storage` capabilities plus the optional `editor.read` → **Reload**.
 
 Add the mappings to `~/.openideavimrc` (or `~/.ideavimrc`):
 
 ```vim
-let mapleader = " "                                            " LazyVim's leader
-nnoremap <leader><leader> <Action>(plugin.viscum.picker.files)   " find files
-nnoremap <leader>/        <Action>(plugin.viscum.picker.grep)    " live grep
+let mapleader = " "                                                " same as LazyVim
+nnoremap <leader><leader> <Action>(plugin.viscum.picker.files)      " find files
+nnoremap <leader>/        <Action>(plugin.viscum.picker.grep)       " live grep
+nnoremap <leader>,        <Action>(plugin.viscum.picker.buffers)    " open editors
+nnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " grep cursor word (whole word)
+xnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " grep selection
+nnoremap <leader>sb       <Action>(plugin.viscum.picker.lines)      " current file lines
+nnoremap <leader>sd       <Action>(plugin.viscum.picker.diagnostics)     " workspace diagnostics
+nnoremap <leader>sD       <Action>(plugin.viscum.picker.diagnostics-file) " current-file diagnostics
+nnoremap <leader>sS       <Action>(plugin.viscum.picker.symbols)    " workspace symbols
+nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " resume last popup
 ```
 
-`:source ~/.openideavimrc` or restart. The mappings fire while an editor has focus; from anywhere else use Find Action → *Vim Picker: Grep* / *Vim Picker: Files*.
+`:source ~/.openideavimrc` or restart. The mappings fire while an editor has focus; from anywhere else use Find Action → *Vim Picker: Grep* / *Files* / *Grep Word* / *Buffers* / *Buffer Lines* / *Diagnostics* / *Buffer Diagnostics* / *Symbols* / *Resume*.
 
 ## Keys (inside the popup)
 
 | Key | Action |
 |---|---|
-| `Ctrl+j` / `Ctrl+k`, `↑` / `↓` | move in the result list |
-| `Ctrl+n` / `Ctrl+p`, `Ctrl+d` / `Ctrl+u` | scroll the preview down / up half a screen |
-| `Enter` | open the match in the current editor and close |
+| `Ctrl+j` / `Ctrl+k`, `↑` / `↓` | move in the result list (wraps at both ends) |
+| `Ctrl+d` / `Ctrl+u` / `Ctrl+n` / `Ctrl+p` / `Ctrl+f` / `Ctrl+b` | scroll the preview down / up half a screen |
+| `Ctrl+↑` / `Ctrl+↓` | query history: older / newer (kept per mode, up to 50 entries, survives a restart) |
+| `Enter` | open the active row and close (buffers switches to that editor) |
 | `Esc` | close |
-| `Tab` / `Shift+Tab` | switch grep ⇄ files (keeps the query) |
-| `Ctrl+g` | show / hide hidden (dot) files |
+| `Tab` / `Shift+Tab` | switch grep ⇄ files (keeps the query; these two modes only) |
+| `Ctrl+g` | show / hide hidden (dot) files (grep / files only) |
+| `Ctrl+/` | key help overlay |
+| click / double-click a result row | select / open |
 
 The first keystroke after the popup opens goes to the query field — no click needed.
 
@@ -70,15 +87,15 @@ The first keystroke after the popup opens goes to the query field — no click n
 | `maxResults` | `200` | results per query (50–2000) |
 | `filesExclude` | `[]` | extra project-relative globs to exclude in both modes |
 
-The left / right split ratio is remembered between sessions.
+The left / right split ratio is remembered between sessions. The per-mode query history is remembered too.
 
 ## Known limitations
 
-- No opening in a split or a new tab (the host API only opens in the current editor); no quickfix or multi-select.
+- No opening in a split or a new tab (it would need the high-risk `ide.commands` capability, which this plugin does not request); no quickfix or multi-select, and no normal mode.
 - Colours follow OpenIDEA's **UI theme**; the Editor Color Scheme is not exposed to plugin pages, and the preview has no syntax highlighting.
 - Grep latency is whatever OpenIDEA's own search takes on your project; queries are debounced and never queue up.
 - Leader mappings only fire while an editor has focus.
-- Only project files are searched — nothing outside the project, no open / recent files.
+- Recent files have no host API and are not supported for now.
 
 ## Development
 
@@ -86,10 +103,13 @@ The left / right split ratio is remembered between sessions.
 plugin.toml               manifest: commands, popup dialog, capabilities, settings schema
 src/lib.rs                Plugin + Views: commands open the popup, page messages → session
 src/session.rs            session state machine (query / mode / hidden / cursor / open)
+src/editor.rs             editor snapshot, cursor-word / selection pure functions
+src/history.rs            per-mode query history
+src/problems.rs           diagnostics flattening and sorting
 src/search.rs             regex compile (smart case), grep filtering, nucleo fuzzy ranking
 src/preview.rs            preview windowing, highlight, LRU cache
 src/proto.rs              page ↔ plugin JSON protocol
-web/picker.{html,css,js}  the popup page: DOM rendering, keys, split handle, watchdog
+web/picker.{html,css,js}  the popup page: DOM rendering, keys, split handle, watchdog, help overlay
 tests/                    integration tests against the SDK's MockHost
 ```
 
