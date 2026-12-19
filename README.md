@@ -18,7 +18,15 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 - Rust stable with the `wasm32-wasip2` target and the `openidea-plugin` CLI:
   `cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.61 ide-host --bin openidea-plugin`
 
-## Install (from source)
+## Install
+
+### From a GitHub release
+
+1. Download `viscum.picker-<version>.oiplugin` from [Releases](https://github.com/Miragefl/openidea-vim-picker/releases).
+2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → pick the `.oiplugin` → accept. The package is unsigned, so the install page says so.
+3. Grant the two low-risk capabilities (`project.read`, `storage`) → **Reload**, then add the mappings below.
+
+### From source
 
 ```sh
 git clone https://github.com/Miragefl/openidea-vim-picker

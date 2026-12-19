@@ -18,7 +18,15 @@
 - Rust stable + `wasm32-wasip2` 目标，以及 `openidea-plugin` CLI：
   `cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.61 ide-host --bin openidea-plugin`
 
-## 安装（从源码）
+## 安装
+
+### 从 GitHub Release 安装
+
+1. 在 [Releases](https://github.com/Miragefl/openidea-vim-picker/releases) 下载 `viscum.picker-<版本>.oiplugin`。
+2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → 选那个 `.oiplugin` → 接受。包未签名，安装页会提示。
+3. 授权两项低风险权限（`project.read`、`storage`）→ **Reload**，然后加下面的映射。
+
+### 从源码安装
 
 ```sh
 git clone https://github.com/Miragefl/openidea-vim-picker
