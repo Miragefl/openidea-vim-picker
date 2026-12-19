@@ -2,7 +2,8 @@ id = "viscum.picker"
 name = "Vim Picker"
 version = "0.1.0"
 description = "Telescope-style search popup: regex grep and fuzzy file finder with a preview pane, opened from Vim leader mappings."
-authors = []
+authors = ["Miragefl"]
+license = "MIT"
 # 市场分类（最多 3 个）：languages、themes、icon-themes、linters、
 # vcs、ai、frameworks、tools、other。
 categories = ["tools"]
