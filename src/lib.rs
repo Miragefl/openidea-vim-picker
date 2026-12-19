@@ -4,17 +4,20 @@
 //! 协议状态机）在 `session` / `search` / `preview` 等模块；本文件只做
 //! 接线——命令建会话并打开弹窗、把页面消息喂给会话、把出站消息发回页面。
 
+pub mod editor;
+pub mod history;
 pub mod preview;
+pub mod problems;
 pub mod proto;
 pub mod search;
 pub mod session;
 pub mod settings;
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, LogLevel, Plugin, host, register_plugin};
+use openidea_plugin::{Error, Invocation, LogLevel, Plugin, Range, host, register_plugin};
 
 use proto::{Inbound, Mode, Outbound};
-use session::{HostBridge, Session, FIND_LIMIT};
+use session::{HostBridge, Session, SessionExtra, FIND_LIMIT};
 use settings::Settings;
 
 /// 弹窗 id（与 plugin.toml 的 `[[contributes.dialogs]]` 一致）。
@@ -64,6 +67,28 @@ impl HostBridge for RealHost {
 
     fn storage_set(&self, key: &str, value: &str) -> Result<(), Error> {
         host::storage::set(key, value)
+    }
+
+    fn open_editors(&self) -> Result<Vec<openidea_plugin::OpenEditor>, Error> {
+        // 走全局宿主函数（窗口作用域由调用上下文决定，不需要项目句柄）
+        host::open_editors()
+    }
+
+    fn problems(&self, path: Option<&str>) -> Result<Vec<openidea_plugin::FileProblems>, Error> {
+        host::problems(path)
+    }
+
+    fn symbols(&self, query: &str, limit: u32) -> Result<Vec<openidea_plugin::SymbolInfo>, Error> {
+        // 走项目句柄：符号索引挂在项目上，无项目报 NotFound
+        self.project()?.symbols(query, limit)
+    }
+
+    fn open_editor(&self, path: &str, selection: Option<Range>) -> Result<(), Error> {
+        host::open_editor(path, selection)
+    }
+
+    fn document(&self, path: &str) -> Result<openidea_plugin::Document, Error> {
+        self.project()?.document(path)
     }
 }
 
@@ -120,7 +145,7 @@ impl VimPicker {
                 Some(format!("文件列表获取失败：{e}")),
             ),
         };
-        Ok(Session::new(mode, settings, root, index, find_error))
+        Ok(Session::new(mode, settings, root, index, find_error, SessionExtra::default()))
     }
 
     /// 把新会话的 init + 首批 results post 给页面（init / 首批 results 由

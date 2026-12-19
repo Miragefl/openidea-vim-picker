@@ -591,14 +591,15 @@ fn protocol_serde_roundtrip() {
 
     // 出站：每条可序列化且含正确的 "t"
     let tags: Vec<(Outbound, &str)> = vec![
-        (Outbound::Init { mode: Mode::Grep, show_hidden: false, split: 0.4, files_truncated: false }, "init"),
+        (Outbound::Init { mode: Mode::Grep, show_hidden: false, split: 0.4, files_truncated: false, q: None, whole_word: false, history: Vec::new(), resume: false, active: None }, "init"),
         (Outbound::Busy { on: true }, "busy"),
         (
             Outbound::Results {
                 seq: 1,
                 mode: Mode::Files,
-                items: vec![Item { id: "a".into(), path: "a.rs".into(), line: None, text: None, hl: vec![(0, 1)] }],
+                items: vec![Item { id: "a".into(), path: "a.rs".into(), line: None, text: None, hl: vec![(0, 1)], col: None, flag: None, kind: None, tone: None }],
                 more: false,
+                note: None,
             },
             "results",
         ),
@@ -629,6 +630,11 @@ fn protocol_serde_roundtrip() {
         show_hidden: true,
         split: 0.4,
         files_truncated: true,
+        q: None,
+        whole_word: false,
+        history: Vec::new(),
+        resume: false,
+        active: None,
     });
     assert!(json.contains("\"showHidden\":true"), "init 用 showHidden 字段名，实际 {json}");
     assert!(json.contains("\"filesTruncated\":true"), "init 用 filesTruncated 字段名，实际 {json}");

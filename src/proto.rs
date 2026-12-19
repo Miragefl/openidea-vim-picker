@@ -6,7 +6,8 @@
 //! `PreviewError` 必须产出 `previewError`，故统一用 `camelCase`。
 
 use serde::{Deserialize, Serialize};
-/// 弹窗模式：grep 全文正则 / files 文件名模糊。
+/// 弹窗模式：grep 全文正则 / files 文件名模糊 / buffers 已打开缓冲 / lines
+/// 当前文件行 / diagnostics 问题列表 / symbols 项目符号（Telescope 六模式）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -14,6 +15,28 @@ pub enum Mode {
     Grep,
     /// 文件名模糊匹配。
     Files,
+    /// 已打开编辑器（缓冲）列表。
+    Buffers,
+    /// 当前编辑器内的行跳转。
+    Lines,
+    /// Problems 视图诊断列表。
+    Diagnostics,
+    /// 项目符号模糊搜索（宿主内存索引）。
+    Symbols,
+}
+
+/// 结果行的语气标签（diagnostics 模式按 severity 着色；与宿主 [`openidea_plugin::Severity`] 对齐）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tone {
+    /// 错误。
+    Error,
+    /// 警告。
+    Warning,
+    /// 信息。
+    Info,
+    /// 提示。
+    Hint,
 }
 
 /// 页面 → 插件消息（`openidea.postMessage(JSON.stringify(msg))`）。
@@ -75,7 +98,7 @@ impl Inbound {
     }
 }
 
-/// grep / files 的一条结果行。
+/// 一条结果行（grep / files / buffers / lines / diagnostics / symbols 共用）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     /// 结果 id：grep = `"{绝对路径}:{行}"`（同行多匹配已去重），files = 绝对路径；open / cursor 用。
@@ -88,6 +111,18 @@ pub struct Item {
     pub text: Option<String>,
     /// 高亮区间（0-based、UTF-16）：`text` 非空时作用于 `text`，否则作用于 `path`。
     pub hl: Vec<(u32, u32)>,
+    /// 匹配列（0-based、UTF-16；buffers 等无列语义的模式为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+    /// 附加标记（如 diagnostics 的规则码 / symbols 的容器缩写）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+    /// 结果类别（symbols 的 kind：`class` / `method`…）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 语气标签（diagnostics 按 severity 着色；其余模式为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
 }
 
 /// 预览里的一处匹配高亮。
@@ -117,6 +152,21 @@ pub enum Outbound {
         split: f64,
         /// true：`find_files` 达到上限被宿主截断（files 模式页脚提示"文件列表已截断"）。
         files_truncated: bool,
+        /// 预填查询（编辑器光标词等；`None` 不序列化，wire 兼容旧页面）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+        /// 整词匹配开关初值。
+        #[serde(default)]
+        whole_word: bool,
+        /// 当前模式的历史查询（最近的在前由页面展示；插件侧 [`crate::history::MAX`] 条内）。
+        #[serde(default)]
+        history: Vec<String>,
+        /// true：本次 init 是 resume（恢复上次的查询与活动行）。
+        #[serde(default)]
+        resume: bool,
+        /// resume 时要恢复的活动行下标；`None` 不序列化。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<usize>,
     },
     /// 宿主搜索开始 / 结束（列表区转圈）。
     Busy {
@@ -133,6 +183,9 @@ pub enum Outbound {
         items: Vec<Item>,
         /// true：还有更多结果未展示。
         more: bool,
+        /// 页脚附注（如"已按 severity 排序"）；`None` 不序列化（wire 兼容旧页面）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// 预览内容。
     #[serde(rename_all = "camelCase")]
@@ -184,6 +237,108 @@ impl Outbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_new_variants_roundtrip_lowercase() {
+        // 六模式 JSON 名全小写（Buffers/Lines/Diagnostics/Symbols 新增）
+        assert_eq!(serde_json::to_string(&Mode::Buffers).unwrap(), r#""buffers""#);
+        assert_eq!(serde_json::to_string(&Mode::Lines).unwrap(), r#""lines""#);
+        assert_eq!(serde_json::to_string(&Mode::Diagnostics).unwrap(), r#""diagnostics""#);
+        assert_eq!(serde_json::to_string(&Mode::Symbols).unwrap(), r#""symbols""#);
+        // 往返：解码回同一变体
+        assert_eq!(Inbound::decode(r#"{"t":"mode","mode":"buffers"}"#), Some(Inbound::Mode { mode: Mode::Buffers }));
+        assert_eq!(
+            Inbound::decode(r#"{"t":"mode","mode":"diagnostics"}"#),
+            Some(Inbound::Mode { mode: Mode::Diagnostics })
+        );
+        assert_eq!(Inbound::decode(r#"{"t":"ready","mode":"symbols"}"#), Some(Inbound::Ready { mode: Some(Mode::Symbols) }));
+        assert_eq!(Inbound::decode(r#"{"t":"ready","mode":"lines"}"#), Some(Inbound::Ready { mode: Some(Mode::Lines) }));
+    }
+
+    #[test]
+    fn tone_serializes_lowercase() {
+        assert_eq!(serde_json::to_string(&Tone::Error).unwrap(), r#""error""#);
+        assert_eq!(serde_json::to_string(&Tone::Warning).unwrap(), r#""warning""#);
+        assert_eq!(serde_json::to_string(&Tone::Info).unwrap(), r#""info""#);
+        assert_eq!(serde_json::to_string(&Tone::Hint).unwrap(), r#""hint""#);
+        assert_eq!(serde_json::from_str::<Tone>(r#""warning""#).unwrap(), Tone::Warning);
+    }
+
+    #[test]
+    fn item_optional_fields_default_and_skip_when_none() {
+        // 旧 JSON（无 col/flag/kind/tone）解码：新字段全部缺省 None
+        let item: Item = serde_json::from_str(r#"{"id":"/p/a.rs:0","path":"a.rs","line":0,"text":"foo","hl":[]}"#).unwrap();
+        assert_eq!(item.col, None);
+        assert_eq!(item.flag, None);
+        assert_eq!(item.kind, None);
+        assert_eq!(item.tone, None);
+        // None 字段不序列化：JSON 形态与旧协议完全一致
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains("col"), "col 缺省不序列化，实际 {json}");
+        assert!(!json.contains("flag"), "flag 缺省不序列化，实际 {json}");
+        assert!(!json.contains("kind"), "kind 缺省不序列化，实际 {json}");
+        assert!(!json.contains("tone"), "tone 缺省不序列化，实际 {json}");
+        // 带 tone 的往返
+        let item: Item =
+            serde_json::from_str(r#"{"id":"x","path":"a.rs","line":3,"col":7,"flag":"E","kind":"struct","tone":"error","hl":[]}"#).unwrap();
+        assert_eq!(item.col, Some(7));
+        assert_eq!(item.flag.as_deref(), Some("E"));
+        assert_eq!(item.kind.as_deref(), Some("struct"));
+        assert_eq!(item.tone, Some(Tone::Error));
+    }
+
+    #[test]
+    fn init_legacy_json_without_new_fields_decodes() {
+        // 旧版 init JSON（无 q/wholeWord/history/resume/active）：新字段按缺省解出
+        let init: Outbound = serde_json::from_str(
+            r#"{"t":"init","mode":"grep","showHidden":false,"split":0.4,"filesTruncated":false}"#,
+        )
+        .unwrap();
+        let Outbound::Init { q, whole_word, history, resume, active, .. } = init else {
+            panic!("应解出 init，实际 {init:?}");
+        };
+        assert_eq!(q, None);
+        assert!(!whole_word);
+        assert!(history.is_empty());
+        assert!(!resume);
+        assert_eq!(active, None);
+        // q / active 为 None 时不序列化（wire 兼容旧页面）
+        let plain = Outbound::Init {
+            mode: Mode::Grep,
+            show_hidden: false,
+            split: 0.4,
+            files_truncated: false,
+            q: None,
+            whole_word: false,
+            history: Vec::new(),
+            resume: false,
+            active: None,
+        };
+        let json = Outbound::encode(&plain);
+        assert!(!json.contains("\"q\""), "q 为 None 不序列化，实际 {json}");
+        assert!(!json.contains("\"active\""), "active 为 None 不序列化，实际 {json}");
+        assert!(json.contains("\"wholeWord\":false"), "wholeWord 始终序列化，实际 {json}");
+        assert!(json.contains("\"history\":[]"), "history 始终序列化，实际 {json}");
+        assert!(json.contains("\"resume\":false"), "resume 始终序列化，实际 {json}");
+    }
+
+    #[test]
+    fn results_note_optional_and_skipped_when_none() {
+        // 旧 JSON 无 note：缺省 None；None 不序列化
+        let results: Outbound =
+            serde_json::from_str(r#"{"t":"results","seq":1,"mode":"grep","items":[],"more":false}"#).unwrap();
+        let Outbound::Results { note, .. } = results else {
+            panic!("应解出 results");
+        };
+        assert_eq!(note, None);
+        let plain = Outbound::Results { seq: 1, mode: Mode::Grep, items: Vec::new(), more: false, note: None };
+        let json = Outbound::encode(&plain);
+        assert!(!json.contains("note"), "note 为 None 不序列化，实际 {json}");
+        // 带 note 的往返
+        let with_note = Outbound::Results { seq: 1, mode: Mode::Grep, items: Vec::new(), more: false, note: Some("截断".into()) };
+        let json = Outbound::encode(&with_note);
+        assert!(json.contains("\"note\":\"截断\""), "note 有值时序列化，实际 {json}");
+    }
 
     #[test]
     fn decode_rejects_malformed_fields() {
