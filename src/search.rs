@@ -6,16 +6,38 @@
 use std::collections::HashSet;
 
 use globset::GlobSet;
-use nucleo_matcher::{Config, Matcher, Utf32Str};
+use nucleo_matcher::{Config, Matcher as FuzzyMatcher, Utf32Str};
 use openidea_plugin::{TextMatch, TextSearch};
 use regex::{Regex, RegexBuilder};
 
-/// 按大小写策略编译 grep 正则（供 `search_text` 与本地 hl 共用同一份语义）。
-/// - `pattern`: 用户输入的正则
-/// - `case_sensitive`: `Settings.case_mode.resolve(q)` 的结果
-/// - 返回：编译好的 `Regex`；非法正则报错（调用方发 `error`，不调宿主）
-pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
-    RegexBuilder::new(pattern).case_insensitive(!case_sensitive).build()
+/// grep 匹配器：本地正则 + 宿主查询是否走字面量快路径（设计稿 §5.1 第 3 步）。
+#[derive(Debug)]
+pub struct Matcher {
+    /// 本地正则（字面量查询经 `regex::escape` 编译，语义与原文一致）；
+    /// hl 求值与预览高亮共用这一份。
+    pub regex: Regex,
+    /// true：查询不含正则元字符，宿主 `TextQuery.regex = false` 走字面量快路径。
+    pub literal: bool,
+}
+
+/// 查询不含任何正则元字符（``\ . + * ? ( ) [ ] { } | ^ $``）即为纯字面量：
+/// 宿主 `search_text` 底层是 `grep-regex` 的 `fixed_strings(!is_regex)`，
+/// 字面量走 SIMD 快路径，比 NFA 快得多。
+pub fn is_plain_literal(q: &str) -> bool {
+    !q.chars()
+        .any(|c| matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'))
+}
+
+/// 按大小写策略编译 grep 匹配器（供 `search_text` 与本地 hl 共用同一份语义）。
+/// - 字面量：`Regex::new(&regex::escape(q))`，宿主侧 `regex = false`
+/// - 否则按原样编译，宿主侧 `regex = true`（两种情况宿主语义一致：
+///   `pattern = q` 原样传入）
+/// - 返回：[`Matcher`]；非法正则报错（调用方发 `error`，不调宿主）
+pub fn build_matcher(q: &str, case_sensitive: bool) -> Result<Matcher, regex::Error> {
+    let literal = is_plain_literal(q);
+    let pattern = if literal { regex::escape(q) } else { q.to_string() };
+    let regex = RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build()?;
+    Ok(Matcher { regex, literal })
 }
 
 /// 绝对路径剥掉项目根后的相对路径；不在根下返回 `None`。
@@ -130,7 +152,7 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
         return Ranked { hits, more: total > limit };
     }
     // 非空查询：逐候选模糊匹配；char 下标 → UTF-16 偏移区间
-    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut matcher = FuzzyMatcher::new(Config::DEFAULT);
     let mut needle_buf = Vec::new();
     let mut hay_buf = Vec::new();
     let needle = Utf32Str::new(query, &mut needle_buf);
@@ -169,15 +191,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_regex_follows_case_flag() {
-        // 不敏感：大写模式也能命中小写文本
-        let re = compile_regex("FOO", false).unwrap();
-        assert!(re.is_match("abc foo abc"));
-        // 敏感：大写模式不命中小写文本
-        let re = compile_regex("FOO", true).unwrap();
-        assert!(!re.is_match("abc foo abc"));
-        // 非法正则报错
-        assert!(compile_regex("(", true).is_err());
+    fn is_plain_literal_detects_metacharacters() {
+        // 纯字母数字：字面量（宿主 fixed_strings 走 SIMD 快路径）
+        assert!(is_plain_literal("OutsideFlowApplication"));
+        // 空串不含任何元字符，判定为字面量（空查询在 session 侧被拦截，不到这里）
+        assert!(is_plain_literal(""));
+        // 集合含 `(` 与 `)`：任一出现即非字面量
+        assert!(!is_plain_literal("foo("));
+        assert!(!is_plain_literal("a.b"));
+        assert!(!is_plain_literal(r"a\db"));
+        // 其余集合字符逐个覆盖
+        assert!(!is_plain_literal("a+b"));
+        assert!(!is_plain_literal("a*b"));
+        assert!(!is_plain_literal("a?b"));
+        assert!(!is_plain_literal("[a]"));
+        assert!(!is_plain_literal("{2}"));
+        assert!(!is_plain_literal("a|b"));
+        assert!(!is_plain_literal("a^b"));
+        assert!(!is_plain_literal("x$"));
+    }
+
+    #[test]
+    fn build_matcher_literal_escapes_and_flags() {
+        // 字面量：literal == true，正则经 escape 后按原文匹配（元字符无特殊含义）
+        let m = build_matcher("foo", true).unwrap();
+        assert!(m.literal);
+        assert!(m.regex.is_match("abc foo abc"));
+        assert!(!m.regex.is_match("abc f-o abc"));
+        // 无元字符时 escape 是恒等，验证生成的模式与 escape 一致
+        assert_eq!(m.regex.as_str(), regex::escape("foo"));
+        // 大小写语义不变：不敏感命中小写、敏感不命中
+        let m = build_matcher("FOO", false).unwrap();
+        assert!(m.literal);
+        assert!(m.regex.is_match("abc foo abc"));
+        let m = build_matcher("FOO", true).unwrap();
+        assert!(!m.regex.is_match("abc foo abc"));
+    }
+
+    #[test]
+    fn build_matcher_regex_keeps_user_semantics() {
+        // 含元字符：literal == false，按用户正则原意编译（a.b 匹配 axb）
+        let m = build_matcher("a.b", true).unwrap();
+        assert!(!m.literal);
+        assert!(m.regex.is_match("axb"), "未 escape：. 应当任意字符");
+        assert!(m.regex.is_match("a.b"), ". 也匹配字面点");
+        // 非法正则报错（调用方发 error，不调宿主）
+        assert!(build_matcher("(", true).is_err());
     }
 
     #[test]
@@ -209,11 +268,11 @@ mod tests {
     fn utf16_offsets_for_cjk_and_emoji() {
         // 中文各占 1 个 UTF-16 code unit：foo 在「中文foo中文」中为 [2,5)
         assert_eq!(byte_to_utf16("中文foo中文", 6), 2);
-        let re = compile_regex("foo", true).unwrap();
+        let re = build_matcher("foo", true).unwrap().regex;
         assert_eq!(regex_hl(&re, "中文foo中文"), vec![(2, 5)]);
         // emoji 占 2 个 code unit：ab 在「😀ab」中为 [2,4)
         assert_eq!(byte_to_utf16("😀ab", 4), 2);
-        let re = compile_regex("ab", true).unwrap();
+        let re = build_matcher("ab", true).unwrap().regex;
         assert_eq!(regex_hl(&re, "😀ab"), vec![(2, 4)]);
     }
 

@@ -1,9 +1,12 @@
-/* openidea-vim-picker 弹窗页样式（设计稿 §4）。
+/* openidea-vim-picker 弹窗页样式（设计稿 §4、§4.2）。
  *
  * 页面运行在 sandbox iframe：只加载同目录文件，无网络、无外链。
- * 颜色策略：宿主 IDE 控件色变量（--openidea-*）优先；宿主没有的
- * （活动行底色、匹配高亮、预览行号）按 html[data-theme="dark|light"] 各写一套
- * 显式值，data-theme 由 picker.js 依据 openidea.theme.dark 维护。 */
+ * 重要（设计稿 §4.2）：web 弹窗页没有宿主 html/body 的 BASE_STYLE（那段只给
+ * 声明式 Body::Html），宿主只经 frame-bridge 把 --openidea-* 变量写到 :root
+ * 内联样式——body 的颜色 / 字体 / 字号必须在本文件自己声明，不能假设注入。
+ * 颜色策略：一律取 IDE 变量（--openidea-*）；宿主没有的（活动行底色、匹配
+ * 高亮、预览行号）按 html[data-theme="dark|light"] 各写一套显式值，只作
+ * 变量缺失时的回退，data-theme 由 picker.js 依据 openidea.theme.dark 维护。 */
 
 /* 宿主变量覆盖不到的颜色；默认暗色，light 主题整组覆盖 */
 html {
@@ -25,7 +28,8 @@ html[data-theme="light"] {
 html, body { height: 100%; }
 
 /* 整页竖排三段：输入框 / 左右分栏 / 页脚。
-   文字颜色与 UI 字体宿主已注入 body，这里不重复；frame 透明，body 用 IDE 表面色。 */
+   web 弹窗页无宿主 BASE_STYLE（设计稿 §4.2）：文字颜色与 UI 字体 / 字号
+   必须在此自己声明；frame 透明，body 用 IDE 表面色（无变量时透明）。 */
 body {
   margin: 0;
   display: flex;
@@ -34,6 +38,10 @@ body {
   padding: 8px;
   box-sizing: border-box;
   overflow: hidden;
+  color: var(--openidea-fg, CanvasText);
+  font-family: var(--openidea-font-ui, system-ui, sans-serif);
+  font-size: var(--openidea-font-size, 13px);
+  line-height: 1.4;
   background: var(--openidea-bg, transparent);
 }
 
@@ -41,11 +49,13 @@ body {
 #query {
   flex: none;
   box-sizing: border-box;
+  /* 输入框默认不继承字体：显式继承 body 的 UI 字体与字号（不写死 px） */
+  font: inherit;
   height: var(--openidea-h-field, 28px);
   padding: 0 8px;
   color: var(--openidea-fg, inherit);
   background: var(--openidea-bg-field, var(--openidea-bg-input, transparent));
-  border: 1px solid var(--openidea-border-button, var(--openidea-border, rgba(128, 128, 128, 0.4)));
+  border: 1px solid var(--openidea-border, rgba(128, 128, 128, 0.4));
   border-radius: var(--openidea-radius-control, 6px);
   outline: none;
 }
@@ -116,9 +126,9 @@ body {
   padding: 0 8px;
   white-space: nowrap;
 }
-.row:hover { background: var(--openidea-bg-toolbar-hover, transparent); }
-/* 活动行整行高亮（无宿主变量，走 data-theme 两套显式值） */
-.row.active { background: var(--picker-active); }
+.row:hover { background: var(--openidea-bg-hover, transparent); }
+/* 活动行整行高亮：优先宿主选中底色，缺失时回退 data-theme 显式值 */
+.row.active { background: var(--openidea-bg-selected, var(--picker-active)); }
 /* grep：匹配行文本占主位，超长省略 */
 .row .txt {
   flex: 1 1 auto;
@@ -126,14 +136,14 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 路径:行号 弱化暗色，超长省略 */
+/* 路径:行号 弱化弱色，超长省略；字号用 em 相对 body（不写死 px，设计稿 §4.2） */
 .row .loc {
   flex: none;
   max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
-  font-size: 11px;
+  color: var(--openidea-fg-muted);
+  font-size: 0.92em;
 }
 /* files：路径是唯一内容也是匹配对象，恢复正常前景色 */
 .row.file .loc {
@@ -141,11 +151,15 @@ body {
   font-size: inherit;
   max-width: 100%;
 }
-/* 匹配高亮区间（hl，按 UTF-16 下标切分出的 .hl span） */
+/* 匹配高亮区间（hl，按 UTF-16 下标切分出的 .hl span）：
+   底色默认用回退变量；支持 color-mix 时改用 accent 混透明（设计稿 §4.2） */
 .hl {
   background: var(--picker-hl-bg);
-  color: var(--picker-hl-fg);
+  color: var(--openidea-fg-strong, var(--picker-hl-fg));
   border-radius: 2px;
+}
+@supports (color: color-mix(in srgb, red, blue)) {
+  .hl { background: color-mix(in srgb, var(--openidea-accent) 28%, transparent); }
 }
 
 /* ---- 状态层：列表空态 / 搜索中 / 错误，预览占位 / 错误（绝对定位覆盖各自面板） ---- */
@@ -161,19 +175,20 @@ body {
   padding: 0 12px;
   text-align: center;
   white-space: pre-wrap;
-  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
+  color: var(--openidea-fg-muted);
   pointer-events: none; /* 状态层不挡分隔条拖拽 */
 }
 /* 错误态红字 */
 #list-status.err,
 #preview-status.err { color: var(--openidea-danger, #e5534b); }
 
-/* 搜索中转圈（页面本地驱动：发 query 置位，results / error 清除） */
+/* 搜索中转圈（页面本地驱动：仅 inFlight 期间显示，results / error 清除）；
+   尺寸随 em 缩放，不写死 px */
 .spin {
-  width: 14px;
-  height: 14px;
-  border: 2px solid var(--openidea-border, rgba(128, 128, 128, 0.4));
-  border-top-color: var(--openidea-fg-faint, currentColor);
+  width: 1.1em;
+  height: 1.1em;
+  border: 0.15em solid var(--openidea-border, rgba(128, 128, 128, 0.4));
+  border-top-color: var(--openidea-fg-muted, currentColor);
   border-radius: 50%;
   animation: picker-spin 0.8s linear infinite;
 }
@@ -185,13 +200,13 @@ body {
   .spin { animation: none; }
 }
 
-/* ---- 预览：等宽字体 + 行号栏 ---- */
+/* ---- 预览：等宽字体 + 行号栏（字体字号取 IDE 变量，不写死 px，设计稿 §4.2） ---- */
 #preview {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  font-family: var(--openidea-font-mono, monospace);
-  font-size: 12px;
+  font-family: var(--openidea-font-mono, ui-monospace, Menlo, monospace);
+  font-size: var(--openidea-font-size, 13px);
   line-height: 1.5;
 }
 /* 大文件提示：钉在预览顶部，滚动不丢 */
@@ -201,24 +216,24 @@ body {
   z-index: 1;
   padding: 3px 10px;
   background: var(--openidea-bg, transparent);
-  color: var(--openidea-warning, #d7a65f);
+  color: var(--openidea-warning, #c98a1b);
   font-family: var(--openidea-font-ui, sans-serif);
-  font-size: 11px;
+  font-size: 0.92em;
 }
 /* 预览行：行号 + 内容；pre 保留原始空白与缩进 */
 .pv-row {
   display: flex;
   white-space: pre;
 }
-/* 需居中的匹配行：整行标底色 */
-.pv-row.center { background: var(--picker-active); }
+/* 需居中的匹配行：整行标底色（同活动行：宿主变量优先，回退显式值） */
+.pv-row.center { background: var(--openidea-bg-selected, var(--picker-active)); }
 /* 行号栏：固定宽右对齐；横向滚动时钉在左侧，底色遮住底下内容 */
 .pv-ln {
   flex: none;
   width: 52px;
   padding-right: 10px;
   text-align: right;
-  color: var(--picker-ln);
+  color: var(--openidea-fg-muted, var(--picker-ln));
   user-select: none;
   position: sticky;
   left: 0;
@@ -239,10 +254,10 @@ body {
   min-height: 20px;
   padding: 0 2px;
   white-space: nowrap;
-  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
-  font-size: 11px;
+  color: var(--openidea-fg-muted);
+  font-size: 0.92em;
 }
 #st-mode { color: var(--openidea-fg-muted, inherit); }
-#st-more { color: var(--openidea-warning, #d7a65f); }
+#st-more { color: var(--openidea-warning, #c98a1b); }
 /* 错误槽位红字：有结果行时错误不藏列表，改放这里（下一条 results 清除） */
 #st-err { color: var(--openidea-danger, #e5534b); }

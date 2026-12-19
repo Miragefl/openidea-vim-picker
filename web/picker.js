@@ -11,8 +11,10 @@
 
   /* ---------- 常量 ---------- */
 
-  // query / cursor 的防抖窗口（WASM 插件侧无定时器，防抖一律在页面，设计稿 §6）
-  const DEBOUNCE_MS = 150;
+  // query 的防抖窗口（WASM 插件侧无定时器，防抖一律在页面，设计稿 §4.3：250ms）
+  const QUERY_DEBOUNCE_MS = 250;
+  // cursor 的防抖窗口（活动行连续移动合并，设计稿 §6/§7：150ms）
+  const CURSOR_DEBOUNCE_MS = 150;
   // 左栏占比范围（与 Rust SPLIT_RANGE 一致；storage 记忆由 Rust 在 split 消息里完成）
   const SPLIT_MIN = 0.2;
   const SPLIT_MAX = 0.6;
@@ -31,6 +33,9 @@
     active: -1,         // 活动行下标，-1 表示无
     splitRatio: 0.4,    // 左栏占比（init / 拖拽更新）
     previewPath: null,  // 当前预览的相对路径；活动行换到同文件时可立即滚动
+    inFlight: false,    // 已发出 query 且未收到匹配 seq 的 results / error（设计稿 §4.3）
+    pendingText: null,  // 在途时到点的防抖文本；响应到达后立即补发（null = 无积压）
+    lastSent: null,     // 最近一次实际发出的查询文本（补发去重用）
   };
 
   /* ---------- DOM 引用 ---------- */
@@ -162,7 +167,7 @@
   // 活动行 id → cursor 消息（150ms 防抖合并连续移动）
   function sendCursorSoon(id) {
     clearTimeout(cursorTimer);
-    cursorTimer = setTimeout(() => send({ t: "cursor", id }), DEBOUNCE_MS);
+    cursorTimer = setTimeout(() => send({ t: "cursor", id }), CURSOR_DEBOUNCE_MS);
   }
   // 取消排队中的 cursor（列表清空 / 更换时），防止 Rust 侧结果表已换后回"未知的结果 id"
   function cancelCursor() {
@@ -283,27 +288,76 @@
 
   /* ---------- 出站动作 ---------- */
 
-  // 发 query（seq 单调递增）并把列表置为"搜索中…"；
-  // busy 消息与 results 同批到达（Rust 出站同批 post），转圈完全由页面本地驱动、忽略 busy。
-  function sendQuery() {
+  // 实际发出 query（seq 单调递增）并置在途位；转圈只在 inFlight 期间显示。
+  // busy 消息与 results 同批到达（Rust 出站同批 post），转圈完全由页面本地
+  // 驱动、忽略 busy。Rust 的 Views::handle 同步阻塞，同一时刻只允许一条
+  // 在途查询（设计稿 §4.3）。
+  function sendQuery(text = input.value) {
     cancelCursor(); // 新查询即重建结果表，取消排队中的 cursor（防迟到旧 id 撞新表）
     state.seq += 1;
-    send({ t: "query", q: input.value, seq: state.seq });
+    state.lastSent = text;
+    state.inFlight = true;
+    send({ t: "query", q: text, seq: state.seq });
     setListStatus("搜索中…", "busy");
   }
 
-  // 输入框 input 事件 → query，150ms 防抖
-  const scheduleQuery = debounce(sendQuery, DEBOUNCE_MS);
+  // grep 空查询不发宿主（设计稿 §4.3）：本地清列表、显示占位、不置在途。
+  // 本地 seq+1 让 Rust 可能按旧 seq 重发的 results（如 hidden 重过滤缓存）
+  // 被当作过期丢弃，避免清空后的列表又弹回来。
+  function clearForEmptyGrep() {
+    cancelCursor();
+    state.seq += 1;
+    state.pendingText = null;
+    state.items = [];
+    state.more = false;
+    state.active = -1;
+    renderList();
+    updateFooter();
+    setListStatus(PLACEHOLDER.grep, "");
+  }
 
-  // Tab / Shift+Tab：grep ⇄ files，保留输入框文本；占位与页脚同步后，
-  // 先发 mode 再用当前文本按新规则重发 query（seq 递增）
+  // 输入文本 → 实际动作：grep 空查询本地清空（不发宿主），其余发 query
+  function dispatchQuery(text) {
+    if (state.mode === "grep" && text === "") {
+      clearForEmptyGrep();
+    } else {
+      sendQuery(text);
+    }
+  }
+
+  // 250ms 防抖到点：在途时只记 pendingText 不发（Rust 消息排队会按序慢搜），
+  // 等当前响应到达后在 flushPending 里立即补发（设计稿 §4.3）
+  const scheduleQuery = debounce(() => {
+    if (state.inFlight) {
+      state.pendingText = input.value;
+      return;
+    }
+    dispatchQuery(input.value);
+  }, QUERY_DEBOUNCE_MS);
+
+  // 查询响应到达（results / error）后调用：清在途位；有积压文本且与最近一次
+  // 已发送文本不同 → 立即补发（不再防抖）
+  function flushPending() {
+    if (state.pendingText === null) return;
+    const pending = state.pendingText;
+    state.pendingText = null;
+    if (pending !== state.lastSent) dispatchQuery(pending);
+  }
+
+  // Tab / Shift+Tab：grep ⇄ files，保留输入框文本；占位与页脚同步后发 mode，
+  // 再按新规则处理当前文本。mode 消息本身不置在途；若已有查询在途，本轮文本
+  // 记为 pending，由 Rust 对 mode 重算的 results（seq 匹配）清位后立即补发。
   function switchMode() {
     cancelCursor(); // mode 切换重建结果表，取消排队中的 cursor（防迟到旧 id）
     state.mode = state.mode === "grep" ? "files" : "grep";
     syncPlaceholder();
     updateFooter();
     send({ t: "mode", mode: state.mode });
-    sendQuery();
+    if (state.inFlight) {
+      state.pendingText = input.value;
+    } else {
+      dispatchQuery(input.value);
+    }
   }
 
   // Ctrl+g：翻转隐藏文件开关，发 hidden 并同步页脚（Rust 会回显同值）
@@ -326,6 +380,21 @@
     previewEl.scrollTop += (dir * previewEl.clientHeight) / 2;
   }
 
+  // 预览一行的高度：优先取已渲染行元素的实际高度；无行（空预览）时用
+  // 预览的行高计算值估算，再退回字号 × 1.5（与 CSS line-height 一致）
+  function previewLineHeight() {
+    const row = previewEl.querySelector(".pv-row");
+    if (row) return row.getBoundingClientRect().height;
+    const cs = getComputedStyle(previewEl);
+    const lh = parseFloat(cs.lineHeight);
+    return Number.isFinite(lh) ? lh : parseFloat(cs.fontSize) * 1.5;
+  }
+
+  // Ctrl+n / Ctrl+p：预览下 / 上滚一行（fzf-lua 习惯，设计稿 §4.1；列表移动用 C-j/C-k）
+  function scrollPreviewLine(dir) {
+    previewEl.scrollTop += dir * previewLineHeight();
+  }
+
   /* ---------- 入站消息 ---------- */
 
   // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated。可重入（弹窗已开时
@@ -337,17 +406,23 @@
     state.filesTruncated = msg.filesTruncated === true;
     applySplit(clamp(Number(msg.split) || 0.4, SPLIT_MIN, SPLIT_MAX));
     cancelCursor();
+    // 重置查询门控（设计稿 §8：init 可在任意时刻到达）：在途查询属于被丢弃的
+    // 旧会话、响应不会再来，不清位会让后续输入永远积压在 pendingText
+    state.inFlight = false;
+    state.pendingText = null;
+    state.lastSent = null;
     state.items = [];
     state.more = false;
     state.active = -1;
     state.previewPath = null;
     renderList();
     // 空态文案：grep 随后的首个 results 由用户输入触发（空查询引导语 /
-    // 无匹配）；files 的首批 results 由插件紧随 init 推来（搜索中…一闪而过）
+    // 无匹配）；files 的首批 results 由插件紧随 init 推来。「搜索中…」只在
+    // inFlight 期间显示（设计稿 §4.3），此处一律用引导语
     setListStatus(
       state.mode === "grep"
-        ? (input.value === "" ? "输入正则开始搜索" : "无匹配")
-        : "搜索中…",
+        ? (input.value === "" ? PLACEHOLDER.grep : "无匹配")
+        : PLACEHOLDER.files,
       ""
     );
     previewEl.replaceChildren();
@@ -361,6 +436,7 @@
   // 渲染列表、活动行重置为第一条并（防抖）发 cursor
   function onResults(msg) {
     if (msg.seq !== state.seq) return;
+    state.inFlight = false; // seq 匹配：本次查询响应到达，收在途位（设计稿 §4.3）
     stErr.textContent = ""; // 下一条 results 到达即清除页脚错误槽位
     state.items = Array.isArray(msg.items) ? msg.items : [];
     state.more = msg.more === true;
@@ -370,11 +446,12 @@
     // 空列表的空态文案：grep 空查询是引导语，其余是无匹配
     if (state.items.length === 0) {
       setListStatus(
-        state.mode === "grep" && input.value === "" ? "输入正则开始搜索" : "无匹配",
+        state.mode === "grep" && input.value === "" ? PLACEHOLDER.grep : "无匹配",
         ""
       );
     }
     updateFooter();
+    flushPending(); // 渲染完旧响应后再补发积压文本，转圈由新查询重新点亮
   }
 
   /* ---------- 主题 ---------- */
@@ -442,10 +519,16 @@
     const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey; // 仅 Ctrl
     // Ctrl+字母统一小写比较（Caps Lock 下 e.key 是大写，toLowerCase 后仍生效）
     const k = e.key.toLowerCase();
-    // Ctrl+n / Ctrl+p / Ctrl+j / Ctrl+k：活动行下 / 上（Telescope insert 默认）
-    if (ctrlOnly && (k === "n" || k === "p" || k === "j" || k === "k")) {
+    // Ctrl+n / Ctrl+p：预览下 / 上滚一行（fzf-lua 习惯；不移动列表，设计稿 §4.1）
+    if (ctrlOnly && (k === "n" || k === "p")) {
       e.preventDefault();
-      moveActive(k === "n" || k === "j" ? 1 : -1);
+      scrollPreviewLine(k === "n" ? 1 : -1);
+      return;
+    }
+    // Ctrl+j / Ctrl+k：活动行下 / 上（Telescope insert 默认）
+    if (ctrlOnly && (k === "j" || k === "k")) {
+      e.preventDefault();
+      moveActive(k === "j" ? 1 : -1);
       return;
     }
     // 方向键：同上
@@ -517,11 +600,16 @@
         // 列表区错误（正则错误 / 宿主错误 / 打开失败），弹窗保留：
         // 有结果行时**不藏列表**，错误放页脚红字槽位，用户仍能选别的结果；
         // 无结果行时才在列表区红字显示
+        // error 无 seq 可比对：Rust 对消息串行处理，到达的 error 只可能对应
+        // 当前在途查询（或与查询无关的 open 失败——无在途时清位是空操作），
+        // 清位让后续输入能继续发出
+        state.inFlight = false;
         if (state.items.length > 0) {
           stErr.textContent = msg.msg || "错误";
         } else {
           setListStatus(msg.msg || "错误", "error");
         }
+        flushPending(); // 先展示错误再补发积压文本，转圈/状态由新查询接管
         break;
       case "hidden":
         // Rust 回显开关状态

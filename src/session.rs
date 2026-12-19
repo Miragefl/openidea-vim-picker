@@ -311,8 +311,8 @@ impl Session {
             return vec![Outbound::Results { seq: self.seq, mode: Mode::Grep, items: Vec::new(), more: false }];
         }
         let case_sensitive = self.settings.case_mode.resolve(&self.q);
-        let regex = match search::compile_regex(&self.q, case_sensitive) {
-            Ok(regex) => regex,
+        let matcher = match search::build_matcher(&self.q, case_sensitive) {
+            Ok(matcher) => matcher,
             // 非法正则：发 error 且不调宿主；结果表一并清空
             Err(e) => {
                 self.regex = None;
@@ -320,7 +320,7 @@ impl Session {
                 return vec![Outbound::Error { msg: format!("正则错误：{e}") }];
             }
         };
-        self.regex = Some(regex.clone());
+        self.regex = Some(matcher.regex.clone());
         let mut out = Vec::new();
         let cached = self
             .grep_cache
@@ -337,8 +337,10 @@ impl Session {
             out.push(Outbound::Busy { on: true });
             let limit = self.settings.max_results.saturating_mul(4).min(10_000);
             let query = TextQuery {
+                // pattern 原样传入：字面量与正则两种情况下宿主语义一致；
+                // 字面量（regex=false）走宿主 fixed_strings 的 SIMD 快路径
                 pattern: self.q.clone(),
-                regex: true,
+                regex: !matcher.literal,
                 case_sensitive,
                 whole_word: false,
                 include: Vec::new(),
@@ -362,13 +364,16 @@ impl Session {
                                 msg: "需要在 Settings › Plugins 授权 project.read".into(),
                             });
                         }
-                        other => out.push(Outbound::Error { msg: format!("搜索失败：{other}") }),
+                        other => {
+                            // 搜索失败：附细化关键词提示（T8，真机验收修正）
+                            out.push(Outbound::Error { msg: format!("搜索失败：{other}（请细化关键词）") })
+                        }
                     }
                     return out;
                 }
             }
         };
-        let (items, more) = self.grep_items(&search, &regex);
+        let (items, more) = self.grep_items(&search, &matcher.regex);
         out.push(Outbound::Results { seq: self.seq, mode: Mode::Grep, items, more });
         if called_host {
             // 走过宿主调用：结果之后收掉转圈
@@ -467,7 +472,8 @@ mod tests {
     use crate::proto::PreviewHl;
 
     /// 脱宿主假桥：固定搜索结果 + 内存 storage，记录调用；
-    /// `search_err` / `open_err` 注入宿主失败（错误分类测试用）。
+    /// `search_err` / `open_err` 注入宿主失败（错误分类测试用）；
+    /// `queries` 记录每次 search_text 收到的 (pattern, regex 标志)。
     struct FakeBridge {
         search: TextSearch,
         search_err: Option<Error>,
@@ -475,6 +481,7 @@ mod tests {
         files: HashMap<String, String>,
         storage: std::cell::RefCell<HashMap<String, String>>,
         search_calls: std::cell::RefCell<u32>,
+        queries: std::cell::RefCell<Vec<(String, bool)>>,
         open_calls: std::cell::RefCell<Vec<(String, u32, u32)>>,
     }
 
@@ -487,6 +494,7 @@ mod tests {
                 files: HashMap::new(),
                 storage: std::cell::RefCell::new(HashMap::new()),
                 search_calls: std::cell::RefCell::new(0),
+                queries: std::cell::RefCell::new(Vec::new()),
                 open_calls: std::cell::RefCell::new(Vec::new()),
             }
         }
@@ -531,8 +539,9 @@ mod tests {
     }
 
     impl HostBridge for FakeBridge {
-        fn search_text(&self, _query: &TextQuery, _limit: u32) -> Result<TextSearch, Error> {
+        fn search_text(&self, query: &TextQuery, _limit: u32) -> Result<TextSearch, Error> {
             *self.search_calls.borrow_mut() += 1;
+            self.queries.borrow_mut().push((query.pattern.clone(), query.regex));
             if let Some(e) = &self.search_err {
                 return Err(e.clone());
             }
@@ -753,6 +762,38 @@ mod tests {
     }
 
     #[test]
+    fn grep_literal_fast_path_flags_and_hl() {
+        // 字面量快路径（设计稿 §5.1 第 3 步）：无元字符 → 宿主 TextQuery.regex=false、
+        // pattern 原样；含元字符 → regex=true；两种情况 hl 都与本地匹配器一致
+        //（on_search 回传的命中行文本含 a.b）
+        let search = TextSearch {
+            matches: vec![text_match("/project/a.rs", 0, "val a.b val")],
+            limit_hit: false,
+        };
+        let bridge = FakeBridge::new(search);
+        let mut session = grep_session(&bridge);
+        // 字面量查询 "a"：宿主收到 regex=false、pattern 原样
+        let out = session.handle(Inbound::Query { q: "a".into(), seq: 1 }, &bridge);
+        assert_eq!(bridge.queries.borrow().last(), Some(&("a".to_string(), false)));
+        let Some(Outbound::Results { items, .. }) =
+            out.iter().find(|m| matches!(m, Outbound::Results { .. }))
+        else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items[0].text.as_deref(), Some("val a.b val"), "过滤结果保留");
+        assert_eq!(items[0].hl, vec![(1, 2), (4, 5), (9, 10)], "字面量 hl 与本地匹配一致");
+        // 含元字符查询 "a.b"：宿主收到 regex=true、pattern 原样
+        let out = session.handle(Inbound::Query { q: "a.b".into(), seq: 2 }, &bridge);
+        assert_eq!(bridge.queries.borrow().last(), Some(&("a.b".to_string(), true)));
+        let Some(Outbound::Results { items, .. }) =
+            out.iter().find(|m| matches!(m, Outbound::Results { .. }))
+        else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items[0].hl, vec![(4, 7)], "正则语义：a.b 命中原文 a.b");
+    }
+
+    #[test]
     fn host_error_classification() {
         // Cancelled：只收转圈（Busy{false}），无 Error
         let mut bridge = FakeBridge::new(TextSearch::default());
@@ -777,14 +818,15 @@ mod tests {
         );
         assert!(session.table.is_empty());
 
-        // 其他错误：搜索失败 + 原始原因
+        // 其他错误：搜索失败 + 原始原因 + 细化关键词提示（T8）
         let mut bridge = FakeBridge::new(TextSearch::default());
         bridge.search_err = Some(Error::Failed("boom".into()));
         let mut session = grep_session(&bridge);
         let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
         assert!(
-            out.iter().any(|m| matches!(&m, Outbound::Error { msg } if msg.contains("搜索失败") && msg.contains("boom"))),
-            "其他错误报搜索失败，实际 {out:?}"
+            out.iter().any(|m| matches!(&m, Outbound::Error { msg }
+                if msg.contains("搜索失败") && msg.contains("boom") && msg.contains("（请细化关键词）"))),
+            "其他错误报搜索失败并提示细化关键词，实际 {out:?}"
         );
         assert!(session.table.is_empty());
     }
