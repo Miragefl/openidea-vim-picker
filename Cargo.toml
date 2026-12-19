@@ -1,0 +1,30 @@
+[package]
+name = "openidea-vim-picker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A plugin builds on its own (target wasm32-wasip2), outside any IDE workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }
+# 协议 JSON 编解码（页面 ↔ 插件消息）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# files 模式的模糊打分（与 IDE 内置 Search Everywhere 同款算法）
+nucleo-matcher = "0.3"
+# grep 模式的本地正则编译与 hl 求值
+regex = "1"
+# filesExclude 设置的 glob 匹配（与宿主排除语义一致）；globset 尚无 1.x，最新为 0.4
+globset = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

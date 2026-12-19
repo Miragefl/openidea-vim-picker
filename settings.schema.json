@@ -1,0 +1,28 @@
+{
+  "properties": {
+    "showHidden": {
+      "type": "boolean",
+      "default": false,
+      "description": "弹窗打开时是否包含隐藏文件（路径任一段以 . 开头）；弹窗内可临时切换。"
+    },
+    "caseMode": {
+      "type": "string",
+      "enum": ["smart", "sensitive", "insensitive"],
+      "default": "smart",
+      "description": "grep 大小写策略：smart（查询含大写才区分大小写）/ sensitive（总是区分）/ insensitive（从不区分）。"
+    },
+    "maxResults": {
+      "type": "integer",
+      "default": 200,
+      "minimum": 50,
+      "maximum": 2000,
+      "description": "每次最多返回的结果条数（50–2000）。"
+    },
+    "filesExclude": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "额外的排除规则（项目相对路径 glob，如 dist/**），grep 与 files 两种模式都生效。"
+    }
+  }
+}

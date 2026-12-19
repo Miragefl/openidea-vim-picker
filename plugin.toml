@@ -1,0 +1,47 @@
+id = "viscum.picker"
+name = "Vim Picker"
+version = "0.1.0"
+description = "Telescope-style search popup: regex grep and fuzzy file finder with a preview pane, opened from Vim leader mappings."
+authors = []
+# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
+# vcs, ai, frameworks, tools, other.
+categories = ["tools"]
+# popup 弹窗需要 API 1.21
+engines.openidea = "^1.21"
+# Built by `openidea-plugin build`. The code is loaded the first time one of
+# its commands runs; the commands below show in Find Action before that.
+wasm = "dist/plugin.wasm"
+
+# What the code may do. The user approves these when installing.
+# v0.1.61 实际的 capability 模型只有 project.read / storage 等枚举项：
+# search_text / find_files / read_file / stat / open_location 均由 project.read
+# 门控，setting 无需 capability（设计稿 §9 里的 workspace.* / views.open-location /
+# settings.get 是 README 的 API 点名，不是清单 capability id，声明会被 check 拒绝）。
+[capabilities]
+required = ["project.read", "storage"]
+
+[capabilities.reasons]
+"project.read" = "全文搜索、文件列表、读取文件做预览，以及按 Enter 时打开选中的文件与行。"
+"storage" = "记忆弹窗左右分栏比例（splitRatio）。"
+
+[[contributes.commands]]
+id = "grep"
+title = "Vim Picker: Grep"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "files"
+title = "Vim Picker: Files"
+category = "Vim Picker"
+
+[[contributes.dialogs]]
+id = "picker"
+title = "Vim Picker"
+web = "web/picker.html"
+width = 1200
+height = 700
+# API 1.21：轻量弹窗（点外部 / 切窗口即关闭）
+popup = true
+
+[contributes.settings]
+schema = "settings.schema.json"

@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Vim Picker</title>
+  </head>
+  <body>
+    <!-- 占位页：仅保证 check/build 通过；完整列表 + 预览页面见 Task 3 -->
+    <input id="query" autofocus placeholder="搜索…" />
+    <script>
+      // 页面就绪：通知插件回 init（完整协议见设计稿 §6）
+      openidea.postMessage(JSON.stringify({ t: "ready" }));
+    </script>
+  </body>
+</html>
