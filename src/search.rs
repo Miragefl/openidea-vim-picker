@@ -127,6 +127,28 @@ pub struct Ranked {
     pub more: bool,
 }
 
+/// 精确子序列预检（G1）：`needle` 是否为 `haystack` 的子序列。
+/// - `fold_case = true`：双方按 ASCII 大小写折叠后比较（路径几乎全 ASCII，
+///   非 ASCII 字符按原样比较）
+/// - `fold_case = false`：区分大小写逐字符比较
+///
+/// 预检是精确子序列判断，nucleo 预过滤是启发式——nucleo 0.3.1 的
+/// `should have been caught by prefilter` panic 触发条件正是「预过滤放行但
+/// setup 判定不匹配」；子序列是 fuzzy match 的必要条件，故预检通过后 setup
+/// 不可能失败、nucleo 必然正常返回，预检不通过的候选直接跳过 nucleo（该
+/// 候选本就必然不匹配，与 nucleo 返回 None 等价，语义不变）。
+fn is_subsequence(haystack: &str, needle: &str, fold_case: bool) -> bool {
+    let fold = |c: char| if fold_case { c.to_ascii_lowercase() } else { c };
+    let mut hay = haystack.chars().map(fold);
+    // 双指针：needle 每个字符都在 haystack 剩余部分中按序找得到 → 是子序列
+    for n in needle.chars().map(fold) {
+        if !hay.any(|h| h == n) {
+            return false;
+        }
+    }
+    true
+}
+
 /// files 模式打分排序（设计稿 §5.2）：
 /// - 先按 `show_hidden` 滤掉 dotfile（`filesExclude` 在建会话时已滤）
 /// - 空查询：按字母序取前 `limit`，无高亮
@@ -151,8 +173,25 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
         let hits = order.into_iter().take(limit).map(|j| (visible[j].0, Vec::new())).collect();
         return Ranked { hits, more: total > limit };
     }
-    // 非空查询：逐候选模糊匹配；char 下标 → UTF-16 偏移区间
-    let mut matcher = FuzzyMatcher::new(Config::DEFAULT);
+    // 非空查询：逐候选模糊匹配；char 下标 → UTF-16 偏移区间。
+    // nucleo 0.3.1 崩溃规避（真机验收第二轮修正，IDE 日志 6 次 panic）：该版本
+    // 在 Config::DEFAULT（ignore_case=true）下，含大写字母的 needle 遇「ASCII
+    // 候选含该序列（大小写混合）」会触发 fuzzy_optimal.rs:37 的
+    // `should have been caught by prefilter` 断言 → WASM 陷阱 → 插件实例重启、
+    // 会话丢失、页面假死。本地探针穷举证明：ignore_case=false（原样 needle）
+    // 与「needle 全小写 + ignore_case=true」均 0 panic，故 fzf smart-case 在此
+    // 自己实现：查询含大写 → needle 原样 + 大小写敏感；查询全小写 → 不敏感
+    // （needle 无大写，安全）。两种配置都带 match_paths() 的路径分隔加分，
+    // 打分 / 排序 / more 语义一致。Config 含私有字段，struct-update 语法不可
+    // 用，用 mut + 赋值改写 ignore_case。
+    let mut cfg = Config::DEFAULT.match_paths();
+    if query.chars().any(char::is_uppercase) {
+        cfg.ignore_case = false;
+    }
+    // G1 预检的折叠开关与 nucleo 的 ignore_case 同源；Config 随后 move 进
+    // matcher，先取出留用
+    let fold_case = cfg.ignore_case;
+    let mut matcher = FuzzyMatcher::new(cfg);
     let mut needle_buf = Vec::new();
     let mut hay_buf = Vec::new();
     let needle = Utf32Str::new(query, &mut needle_buf);
@@ -161,6 +200,13 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
     type Scored = Vec<(u16, usize, Vec<(u32, u32)>)>;
     let mut scored: Scored = Vec::new();
     for (j, (_, cand)) in visible.iter().enumerate() {
+        // G1 预检（精确子序列，smart-case 规则与 nucleo ignore_case 一致：含
+        // 大写敏感、全小写折叠）：预过滤放行但 setup 判定不匹配正是 nucleo
+        // 0.3.1 prefilter panic 的触发条件，预检不通过直接跳过 nucleo（语义
+        // 等价于返回 None）
+        if !is_subsequence(cand, query, fold_case) {
+            continue;
+        }
         indices.clear();
         let hay = Utf32Str::new(cand, &mut hay_buf);
         let Some(score) = matcher.fuzzy_indices(hay, needle, &mut indices) else {
@@ -189,6 +235,24 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 确定性伪随机（G2）：64 位 LCG（Numerical Recipes 参数），固定种子可
+    /// 复现；仅测试采样用，不新增依赖。
+    struct Lcg(u64);
+
+    impl Lcg {
+        /// 推进状态并返回一个原始伪随机 u64（丢弃低 16 位：LCG 低位周期短）。
+        fn next_u64(&mut self) -> u64 {
+            self.0 =
+                self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 16
+        }
+
+        /// 返回 `[0, n)` 的伪随机数（`n > 0`）。
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+    }
 
     #[test]
     fn is_plain_literal_detects_metacharacters() {
@@ -408,5 +472,105 @@ mod tests {
         let with_dot = vec![".env".to_string(), "a.rs".to_string()];
         assert_eq!(rank_files(&with_dot, "", false, 10).hits.len(), 1);
         assert_eq!(rank_files(&with_dot, "", true, 10).hits.len(), 2);
+    }
+
+    #[test]
+    fn rank_files_no_panic_on_uppercase_needles() {
+        // N1 回归（真机验收第二轮）：nucleo 0.3.1 在 Config::DEFAULT
+        // （ignore_case=true）下，含大写字母的 needle 遇「ASCII 候选含该序列
+        // （大小写混合）」触发 fuzzy_optimal.rs:37 的 `should have been caught
+        // by prefilter` 断言 panic——WASM 陷阱让插件实例重启、会话丢失、页面
+        // 假死（IDE 日志 6 次崩溃）。本地探针穷举证明 ignore_case=false 与
+        // 全小写 needle 均 0 panic。`aB` vs `baAB.txt`、`aa/B` vs `aa/bB.txt`
+        // 是实测必 panic 组合；`aA`/`AA`/`OutsideFlowApplication`/`ofa` 为
+        // 验收冒烟 needle（含中文路径候选一并覆盖）。
+        let candidates = vec![
+            "baAB.txt".to_string(),
+            "aa/bB.txt".to_string(),
+            "src/OutsideFlowApplication.java".to_string(),
+            "src/aA/b.txt".to_string(),
+            "docs/AA.md".to_string(),
+            "src/中文aB.txt".to_string(),
+        ];
+        for q in ["aB", "aa/B", "aA", "AA", "OutsideFlowApplication", "ofa"] {
+            // 旧配置在此 panic；修复后必须安全返回且结果合理（候选确含序列）
+            let ranked = rank_files(&candidates, q, false, 10);
+            assert!(!ranked.hits.is_empty(), "q={q} 应有命中（候选含该序列）");
+        }
+    }
+
+    #[test]
+    fn rank_files_random_pairs_never_panic() {
+        // G2 随机回归（nucleo 0.3.1 prefilter panic）：确定性 LCG 生成 20000 组
+        // (needle, haystack)，字母表 a b A B c C / . _ - 0 1 混合大小写与路径
+        // 元字符，needle 长 1–12、haystack 长 0–60（多段拼成路径样）——混合
+        // 大小写让含大写 needle（敏感分支）与全小写 needle（折叠分支）两条
+        // smart-case 路径都被覆盖；断言 rank_files 对每组不 panic（panic 即测试
+        // 失败）。G1 预检（精确子序列）在结构上保证 fuzzy_indices 不会再触发
+        // 「预过滤放行但 setup 判定不匹配」断言。
+        const ALPHABET: [char; 12] = ['a', 'b', 'A', 'B', 'c', 'C', '/', '.', '_', '-', '0', '1'];
+        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            // needle：长 1–12
+            let needle_len = 1 + rng.below(12) as usize;
+            let needle: String = (0..needle_len)
+                .map(|_| ALPHABET[rng.below(ALPHABET.len() as u64) as usize])
+                .collect();
+            // haystack：多段拼成路径样，总长 0–60（含空串边界）
+            let mut hay = String::new();
+            if rng.below(64) != 0 {
+                loop {
+                    let seg_len = 1 + rng.below(9) as usize;
+                    for _ in 0..seg_len {
+                        hay.push(ALPHABET[rng.below(ALPHABET.len() as u64) as usize]);
+                    }
+                    if hay.len() >= 60 || rng.below(3) == 0 {
+                        break;
+                    }
+                    hay.push('/'); // 段间分隔
+                }
+                hay.truncate(60); // 兜底：字母表全 ASCII 单字节，字节截断安全
+            }
+            let show_hidden = rng.below(2) == 0;
+            let _ = rank_files(std::slice::from_ref(&hay), &needle, show_hidden, 10);
+        }
+    }
+
+    #[test]
+    fn rank_files_directed_panic_pairs_safe() {
+        // G2 定向回归：真机实测触发 prefilter panic 的组合（N1 靠 smart-case
+        // 自实现规避，G1 预检后从结构上不可能再进 fuzzy_indices）；第三组为
+        // 线上崩溃日志的真实路径形态。命中非空断言顺带锁定「候选确含精确
+        // 子序列 → 预检放行 → 正常打分」路径
+        let cases = [
+            ("aB", "baAB"),
+            ("aa/B", "aa/bB"),
+            (
+                "OutsideFlowApplication",
+                "yd-cloud-parking-outside-flow/src/main/java/com/parking/OutsideFlowApplication.java",
+            ),
+        ];
+        for (needle, hay) in cases {
+            let ranked = rank_files(&[hay.to_string()], needle, false, 10);
+            assert!(!ranked.hits.is_empty(), "needle={needle:?} 应命中（候选含精确子序列）");
+        }
+    }
+
+    #[test]
+    fn rank_files_smart_case_matches_fzf_semantics() {
+        // 含大写查询：大小写敏感；全小写查询：不敏感（fzf smart-case 自实现）
+        let candidates =
+            vec!["src/OutsideFlowApplication.java".to_string(), "src/ofa/util.rs".to_string()];
+        // "OFA" 敏感：OutsideFlowApplication 含精确子序列 O-F-A → 命中该候选
+        let ranked = rank_files(&candidates, "OFA", false, 10);
+        assert_eq!(
+            ranked.hits.iter().map(|(i, _)| candidates[*i].as_str()).collect::<Vec<_>>(),
+            vec!["src/OutsideFlowApplication.java"],
+            "OFA 不命中全小写候选 src/ofa/util.rs（敏感）"
+        );
+        // 敏感查询无精确子序列 → 0 命中（穷举证明该配置 0 panic）
+        assert!(rank_files(&candidates, "Xyz", false, 10).hits.is_empty());
+        // "ofa" 全小写：不敏感，两个候选都命中
+        assert_eq!(rank_files(&candidates, "ofa", false, 10).hits.len(), 2);
     }
 }

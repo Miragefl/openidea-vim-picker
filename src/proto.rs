@@ -20,8 +20,20 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum Inbound {
-    /// 页面加载完成；插件回 [`Outbound::Init`]。
-    Ready,
+    /// 页面加载完成 / 看门狗重连；插件回 [`Outbound::Init`]。
+    /// 插件无会话时按 `mode` 重建会话（缺省视为 [`Mode::Grep`]）；有会话时
+    /// 行为不变（只重发 init）。
+    Ready {
+        /// 期望的初始模式；`None`：页面未指定（首次 ready），视为 grep。
+        #[serde(default)]
+        mode: Option<Mode>,
+    },
+    /// 页面诊断快照（真机验收第二轮修正）：任意 JSON 对象（`t == "diag"`），
+    /// 插件以 Info 写 `host::log` 后忽略，不回消息。
+    Diag(
+        /// 诊断字段原样写日志（tag 已由 serde 剥离）。
+        serde_json::Value,
+    ),
     /// 输入框文本变化（页面侧已 150ms 防抖）。
     Query {
         /// 当前输入框文本。
@@ -181,5 +193,27 @@ mod tests {
         assert_eq!(Inbound::decode(r#"{"t":"query","q":"foo"}"#), None);
         // split 的 ratio 是字符串而非数字
         assert_eq!(Inbound::decode(r#"{"t":"split","ratio":"0.4"}"#), None);
+    }
+
+    #[test]
+    fn decode_ready_carries_optional_mode_and_diag_value() {
+        // N2：ready 可携带 mode（看门狗重连）；缺省 None（首次 ready，视为 grep）
+        assert_eq!(Inbound::decode(r#"{"t":"ready"}"#), Some(Inbound::Ready { mode: None }));
+        assert_eq!(
+            Inbound::decode(r#"{"t":"ready","mode":"files"}"#),
+            Some(Inbound::Ready { mode: Some(Mode::Files) })
+        );
+        assert_eq!(
+            Inbound::decode(r#"{"t":"ready","mode":"grep"}"#),
+            Some(Inbound::Ready { mode: Some(Mode::Grep) })
+        );
+        // mode 值非法：整条丢弃（与 mode 消息同语义）
+        assert_eq!(Inbound::decode(r#"{"t":"ready","mode":"x"}"#), None);
+        // N3：diag 任意 JSON 对象可解码；tag 字段剥离后其余字段原样进 Value
+        assert_eq!(
+            Inbound::decode(r#"{"t":"diag","x":1}"#),
+            Some(Inbound::Diag(serde_json::json!({ "x": 1 })))
+        );
+        assert_eq!(Inbound::decode(r#"{"t":"diag"}"#), Some(Inbound::Diag(serde_json::json!({}))));
     }
 }

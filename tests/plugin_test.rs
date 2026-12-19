@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::views::{ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Location, Plugin, Position, Range, TextMatch, TextQuery, TextSearch};
+use openidea_plugin::{Error, Location, LogLevel, Plugin, Position, Range, TextMatch, TextQuery, TextSearch};
 use openidea_vim_picker::proto::{Inbound, Item, Mode, Outbound, PreviewHl};
 use openidea_vim_picker::settings::{CaseMode, Settings};
 use openidea_vim_picker::VimPicker;
@@ -572,7 +572,11 @@ fn commands_reveal_picker_or_error_without_project() {
 #[test]
 fn protocol_serde_roundtrip() {
     // 入站：每条都能解析且字段正确
-    assert_eq!(Inbound::decode(r#"{"t":"ready"}"#), Some(Inbound::Ready));
+    assert_eq!(Inbound::decode(r#"{"t":"ready"}"#), Some(Inbound::Ready { mode: None }));
+    assert_eq!(
+        Inbound::decode(r#"{"t":"ready","mode":"files"}"#),
+        Some(Inbound::Ready { mode: Some(Mode::Files) })
+    );
     assert_eq!(
         Inbound::decode(r#"{"t":"query","q":"foo","seq":3}"#),
         Some(Inbound::Query { q: "foo".into(), seq: 3 })
@@ -719,4 +723,130 @@ fn preview_hl_only_for_window_lines() {
         first + lines.len() as u32,
         hl.iter().map(|h| h.line).collect::<Vec<_>>()
     );
+}
+
+// ---- 真机验收第二轮修正批次（N2–N5） ----
+
+/// 无会话时页面 ready（看门狗重连 / 插件实例重启后重连）：按 ready.mode 重建
+/// 会话、不再 reveal，重建的会话可正常响应查询（N2）。
+#[test]
+fn ready_without_session_rebuilds_session_without_reveal() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    // 无会话 + ready 缺省 mode：按 Grep 重建（缺省视为 grep）
+    let reveals_before = mock.revealed_views().len();
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    assert!(
+        matches!(picker_msgs(&mock).last(), Some(Outbound::Init { mode: Mode::Grep, .. })),
+        "无会话 ready 应回 init(grep)，实际 {:?}",
+        picker_msgs(&mock)
+    );
+    assert_eq!(mock.revealed_views().len(), reveals_before, "ready 重建会话不再 reveal");
+    // 关闭弹窗 → 无会话；ready{mode:"files"}：按 Files 重建
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"files"}"#);
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(msgs.last(), Some(Outbound::Results { mode: Mode::Files, .. })),
+        "ready{{mode:files}} 应回 init(files) + files 首批 results，实际 {msgs:?}"
+    );
+    assert!(
+        matches!(
+            msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. })),
+            Some(Outbound::Init { mode: Mode::Files, .. })
+        ),
+        "最后一条 init 应为 files，实际 {msgs:?}"
+    );
+    assert_eq!(mock.revealed_views().len(), reveals_before, "重建仍不 reveal");
+    // 重建的会话可用：query 正常响应
+    send(&mut plugin, &mock, r#"{"t":"query","q":"a","seq":1}"#);
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), vec!["a.rs"]);
+}
+
+/// 有会话时 ready 不重建：只多一条 init，宿主与 find_files 都不重调（N2）。
+#[test]
+fn ready_with_session_reuses_session() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    assert_eq!(calls.borrow().len(), 1);
+    let before = mock.view_messages().len();
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    assert_eq!(mock.view_messages().len(), before + 1, "有会话时 ready 只回一条 init");
+    assert!(matches!(picker_msgs(&mock).last(), Some(Outbound::Init { .. })));
+    // 会话保留：同 q 再查走缓存，宿主不再调
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":2}"#);
+    assert_eq!(calls.borrow().len(), 1, "ready 未重建会话（grep 缓存仍在）");
+    // find_files 未重调：中途新增的文件不出现在候选里（候选来自建会话时的一次 find_files）
+    mock.add_file("late.rs", "");
+    send(&mut plugin, &mock, r#"{"t":"mode","mode":"files"}"#);
+    let (_, items, _) = last_results(&mock);
+    assert!(!items.iter().any(|i| i.path == "late.rs"), "候选未刷新 = find_files 未重调");
+}
+
+/// diag 消息：写 host::log（Info），不回任何消息（N3）。
+#[test]
+fn diag_logs_and_stays_silent() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    let before_msgs = mock.view_messages().len();
+    send(&mut plugin, &mock, r#"{"t":"diag","x":1}"#);
+    assert_eq!(mock.view_messages().len(), before_msgs, "diag 不回消息");
+    assert!(
+        mock.logs().iter().any(|(level, msg)| *level == LogLevel::Info && msg.contains("picker diag")),
+        "diag 应写 Info 日志，实际 {:?}",
+        mock.logs()
+    );
+}
+
+/// N5：宿主放大倍数 ×4 → ×2，search_text 收到 limit == maxResults * 2。
+#[test]
+fn search_limit_is_max_results_times_two() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    let limits: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+    let bucket = limits.clone();
+    mock.on_search(move |_q: &TextQuery, limit| {
+        bucket.borrow_mut().push(limit);
+        Ok(TextSearch { matches: Vec::new(), limit_hit: false })
+    });
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"x","seq":1}"#);
+    assert_eq!(limits.borrow().as_slice(), &[400], "maxResults=200 → limit=400");
+}
+
+/// N4：每次宿主搜索写耗时日志（字面量 / 毫秒 / 命中数 / limit_hit）。
+#[test]
+fn search_logs_timing_info() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "x")], true);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"x","seq":1}"#);
+    assert!(
+        mock.logs().iter().any(|(level, msg)| *level == LogLevel::Info
+            && msg.contains("picker search: literal=true")
+            && msg.contains("hits=1 limit_hit=true")),
+        "耗时日志应含 literal/ms/hits/limit_hit，实际 {:?}",
+        mock.logs()
+    );
+    // 缓存命中不重写日志（未调宿主）
+    let logs_before = mock.logs().len();
+    send(&mut plugin, &mock, r#"{"t":"query","q":"x","seq":2}"#);
+    assert_eq!(mock.logs().len(), logs_before, "缓存命中不产生搜索日志");
 }

@@ -11,7 +11,7 @@ pub mod session;
 pub mod settings;
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, Plugin, host, register_plugin};
+use openidea_plugin::{Error, Invocation, LogLevel, Plugin, host, register_plugin};
 
 use proto::{Inbound, Mode, Outbound};
 use session::{HostBridge, Session, FIND_LIMIT};
@@ -83,6 +83,25 @@ impl VimPicker {
         let Some(project) = ctx.project() else {
             return Err("没有打开的项目".into());
         };
+        let session = self.build_session(mode, &project)?;
+        // 弹窗是否已开着（closed 事件才置 None）
+        let reopened = self.session.is_some();
+        if reopened {
+            // 弹窗已打开时再次运行命令（设计稿 §8）：宿主对已打开弹窗 reveal
+            // 无效果、页面不会重发 ready —— 直接把 init + 首批 results post 给页面
+            self.post_initial(session, Some(project))?;
+        } else {
+            self.session = Some(session);
+            host::reveal_view(DIALOG_ID)?;
+        }
+        Ok(None)
+    }
+
+    /// 载入设置、find_files 一次并建会话（命令入口与页面 Ready 重连共用）。
+    /// - `mode`: 初始模式
+    /// - `project`: 当前项目句柄（取根目录、读文件列表）
+    /// - 返回：新会话；无项目 / find_files 的索引产物见 [`session::build_file_index`]
+    fn build_session(&self, mode: Mode, project: &openidea_plugin::Project) -> Result<session::Session, Error> {
         let settings = Settings::load();
         let root = project.root()?;
         // find_files 一次：成功 → 经纯函数拆出 (allowlist, 候选, 截断标志)；
@@ -101,24 +120,37 @@ impl VimPicker {
                 Some(format!("文件列表获取失败：{e}")),
             ),
         };
-        // 弹窗是否已开着（closed 事件才置 None）
-        let reopened = self.session.is_some();
-        let session = Session::new(mode, settings, root, index, find_error);
-        if reopened {
-            // 弹窗已打开时再次运行命令（设计稿 §8）：宿主对已打开弹窗 reveal
-            // 无效果、页面不会重发 ready —— 直接用本次调用的项目句柄把
-            // init + 首批 results post 给页面
-            let bridge = RealHost { project: Some(project) };
-            let mut session = session;
-            for out in session.initial_messages(&bridge) {
-                host::post_view_message(DIALOG_ID, &Outbound::encode(&out))?;
-            }
-            self.session = Some(session);
-        } else {
-            self.session = Some(session);
-            host::reveal_view(DIALOG_ID)?;
+        Ok(Session::new(mode, settings, root, index, find_error))
+    }
+
+    /// 把新会话的 init + 首批 results post 给页面（init / 首批 results 由
+    /// [`Session::initial_messages`] 产生），并接管为当前会话。弹窗已开时
+    /// 再运行命令与页面 Ready 重连（N2）两条路径共用。
+    /// - `session`: 新建的会话
+    /// - `project`: 项目句柄（initial_messages 里读 storage 的分栏比例）
+    fn post_initial(
+        &mut self,
+        mut session: session::Session,
+        project: Option<openidea_plugin::Project>,
+    ) -> Result<(), Error> {
+        let bridge = RealHost { project };
+        for out in session.initial_messages(&bridge) {
+            host::post_view_message(DIALOG_ID, &Outbound::encode(&out))?;
         }
-        Ok(None)
+        self.session = Some(session);
+        Ok(())
+    }
+
+    /// 无会话时收到 Ready 的重建路径（N2）：缺省 mode 视为 Grep；无项目报错
+    /// （与命令入口一致）。不 reveal——弹窗本来就开着。
+    /// - `mode`: ready 携带的期望模式
+    /// - `ctx`: 调用上下文（取当前项目）
+    fn rebuild_from_ready(&mut self, mode: Option<Mode>, ctx: &Invocation) -> Result<(), Error> {
+        let Some(project) = ctx.project() else {
+            return Err("没有打开的项目".into());
+        };
+        let session = self.build_session(mode.unwrap_or(Mode::Grep), &project)?;
+        self.post_initial(session, Some(project))
     }
 }
 
@@ -135,7 +167,8 @@ impl Views for VimPicker {
     }
 
     /// 弹窗事件分发：`closed` 丢弃会话；页面文本解析为协议消息喂给会话，
-    /// 出站消息逐条 post 回页面。
+    /// 出站消息逐条 post 回页面。无会话时收到 Ready（页面看门狗重连，N2）
+    /// 按 `ready.mode` 重建会话（不 reveal）；diag 消息（N3）只写日志。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if view != DIALOG_ID {
             return Err(Error::NotFound(format!("view {view}")));
@@ -149,12 +182,24 @@ impl Views for VimPicker {
             // 弹窗只有 Message 与 closed 两类事件，其余忽略
             return Ok(());
         };
-        let Some(session) = self.session.as_mut() else {
-            // 没有会话（弹窗已关闭后迟到的消息）：忽略
-            return Ok(());
-        };
         let Some(msg) = Inbound::decode(&text) else {
             // 非 JSON / 未知 t：忽略
+            return Ok(());
+        };
+        // 页面诊断快照（N3）：只写 Info 日志便于从 IDE 日志定位主题/字体问题，
+        // 不回消息、不动会话（无会话也照收）
+        if let Inbound::Diag(value) = &msg {
+            host::log(LogLevel::Info, &format!("picker diag: {value}"));
+            return Ok(());
+        }
+        let Some(session) = self.session.as_mut() else {
+            // 无会话收到 Ready：插件实例崩溃重启后页面看门狗重连（N2）——
+            // 按 ready.mode 走与命令相同的建会话路径（弹窗本来就开着，不
+            // reveal），再按常规回 init + 首批 results。其余消息是弹窗已
+            // 关闭后的迟到消息：忽略
+            if let Inbound::Ready { mode } = msg {
+                return self.rebuild_from_ready(mode, ctx);
+            }
             return Ok(());
         };
         let bridge = RealHost { project: ctx.project() };

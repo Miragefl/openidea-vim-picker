@@ -2,12 +2,14 @@
 //!
 //! 宿主调用经 [`HostBridge`] 注入：lib.rs 用真实宿主函数实现该 trait
 //! （测试下 `host::*` 即 MockHost，同一份实现直接可测）；session.rs 自身
-//! 不触宿主，模块内用假桥脱宿主测试。
+//! 不触宿主，唯一的例外是搜索耗时诊断日志（N4）直接走 `host::log`（Cargo
+//! test 下即 MockHost 日志）。模块内用假桥脱宿主测试。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use globset::GlobSet;
-use openidea_plugin::{Error, FileStat, TextQuery, TextSearch};
+use openidea_plugin::{Error, FileStat, LogLevel, TextQuery, TextSearch, host};
 use regex::Regex;
 
 use crate::preview::{PreviewCache, split_lines, window, highlight_all};
@@ -149,13 +151,15 @@ impl Session {
     /// 处理一条入站消息，返回要 `post_view_message` 的出站消息序列。
     pub fn handle(&mut self, msg: Inbound, bridge: &dyn HostBridge) -> Vec<Outbound> {
         match msg {
-            Inbound::Ready => self.on_ready(bridge),
+            Inbound::Ready { .. } => self.on_ready(bridge),
             Inbound::Query { q, seq } => self.on_query(q, seq, bridge),
             Inbound::Mode { mode } => self.on_mode(mode, bridge),
             Inbound::Cursor { id } => self.on_cursor(&id, bridge),
             Inbound::Open { id } => self.on_open(&id, bridge),
             Inbound::Hidden { on } => self.on_hidden(on, bridge),
             Inbound::Split { ratio } => self.on_split(ratio, bridge),
+            // 页面诊断快照：lib.rs 已写日志后拦截，这里兜底忽略（不出站）
+            Inbound::Diag(_) => Vec::new(),
         }
     }
 
@@ -301,7 +305,7 @@ impl Session {
     }
 
     /// grep 主流程（设计稿 §5.1）：空查询清列表；正则失败发 error 不调宿主；
-    /// 有当前 q 的缓存不调宿主；否则放大 4 倍调 search_text 后过滤截断。
+    /// 有当前 q 的缓存不调宿主；否则放大 2 倍调 search_text 后过滤截断。
     /// 所有错误路径（含正则错误）都清空结果表，迟到 cursor 不得用旧表出预览。
     fn compute_grep(&mut self, bridge: &dyn HostBridge) -> Vec<Outbound> {
         if self.q.is_empty() {
@@ -328,14 +332,15 @@ impl Session {
             .filter(|(q, _)| *q == self.q)
             .cloned()
             .map(|(_, s)| s);
-        // 缓存命中则不调宿主也不发 busy；否则放大 4 倍调 search_text（上限与宿主一致 10_000）
+        // 缓存命中则不调宿主也不发 busy；否则放大 2 倍调 search_text（N5：过滤
+        // 在客户端，放大倍数越大宿主对每个命中文件二次加载越慢；上限与宿主一致 10_000）
         let mut called_host = false;
         let search = if let Some(search) = cached {
             search
         } else {
             called_host = true;
             out.push(Outbound::Busy { on: true });
-            let limit = self.settings.max_results.saturating_mul(4).min(10_000);
+            let limit = self.settings.max_results.saturating_mul(2).min(10_000);
             let query = TextQuery {
                 // pattern 原样传入：字面量与正则两种情况下宿主语义一致；
                 // 字面量（regex=false）走宿主 fixed_strings 的 SIMD 快路径
@@ -346,8 +351,20 @@ impl Session {
                 include: Vec::new(),
                 exclude: Vec::new(),
             };
+            // N4：每次宿主搜索计时写 Info 日志（IDE 日志定位「一直搜索中」用）
+            let started = Instant::now();
             match bridge.search_text(&query, limit) {
                 Ok(search) => {
+                    host::log(
+                        LogLevel::Info,
+                        &format!(
+                            "picker search: literal={} ms={} hits={} limit_hit={}",
+                            matcher.literal,
+                            started.elapsed().as_millis(),
+                            search.matches.len(),
+                            search.limit_hit
+                        ),
+                    );
                     self.grep_cache = Some((self.q.clone(), search.clone()));
                     search
                 }
@@ -473,7 +490,8 @@ mod tests {
 
     /// 脱宿主假桥：固定搜索结果 + 内存 storage，记录调用；
     /// `search_err` / `open_err` 注入宿主失败（错误分类测试用）；
-    /// `queries` 记录每次 search_text 收到的 (pattern, regex 标志)。
+    /// `queries` 记录每次 search_text 收到的 (pattern, regex 标志)；
+    /// `limits` 记录每次 search_text 收到的放大上限（N5）。
     struct FakeBridge {
         search: TextSearch,
         search_err: Option<Error>,
@@ -482,6 +500,7 @@ mod tests {
         storage: std::cell::RefCell<HashMap<String, String>>,
         search_calls: std::cell::RefCell<u32>,
         queries: std::cell::RefCell<Vec<(String, bool)>>,
+        limits: std::cell::RefCell<Vec<u32>>,
         open_calls: std::cell::RefCell<Vec<(String, u32, u32)>>,
     }
 
@@ -495,6 +514,7 @@ mod tests {
                 storage: std::cell::RefCell::new(HashMap::new()),
                 search_calls: std::cell::RefCell::new(0),
                 queries: std::cell::RefCell::new(Vec::new()),
+                limits: std::cell::RefCell::new(Vec::new()),
                 open_calls: std::cell::RefCell::new(Vec::new()),
             }
         }
@@ -539,9 +559,10 @@ mod tests {
     }
 
     impl HostBridge for FakeBridge {
-        fn search_text(&self, query: &TextQuery, _limit: u32) -> Result<TextSearch, Error> {
+        fn search_text(&self, query: &TextQuery, limit: u32) -> Result<TextSearch, Error> {
             *self.search_calls.borrow_mut() += 1;
             self.queries.borrow_mut().push((query.pattern.clone(), query.regex));
+            self.limits.borrow_mut().push(limit);
             if let Some(e) = &self.search_err {
                 return Err(e.clone());
             }
@@ -594,6 +615,13 @@ mod tests {
         Session::new(Mode::Grep, default_settings(), "/project".into(), empty_index(), None)
     }
 
+    /// 装一个 MockHost 并返回守卫（活到测试结束）：N4 的耗时日志走
+    /// `host::log`，无 mock 时 `host::log` 会 panic；guard 是线程本地的，
+    /// 并行测试互不影响。走宿主成功路径（会写日志）的测试都需要。
+    fn mock_host() -> openidea_plugin::mock::MockHost {
+        openidea_plugin::mock::MockHost::install()
+    }
+
     #[test]
     fn split_reading_falls_back_to_default_on_bad_values() {
         let bridge = FakeBridge::new(TextSearch::default());
@@ -622,6 +650,7 @@ mod tests {
 
     #[test]
     fn stale_seq_is_dropped() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         let bridge = FakeBridge::new(TextSearch::default());
         let mut session = grep_session(&bridge);
         session.handle(Inbound::Query { q: "a".into(), seq: 5 }, &bridge);
@@ -631,7 +660,19 @@ mod tests {
     }
 
     #[test]
+    fn grep_search_limit_is_double_max_results() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
+        // N5：宿主放大倍数 ×4 → ×2（过滤在客户端，放大越大宿主对每个命中文件
+        // 二次加载越慢）；默认 maxResults=200 → limit=400
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        assert_eq!(bridge.limits.borrow().as_slice(), &[400], "limit = max_results * 2");
+    }
+
+    #[test]
     fn grep_flow_busy_and_cache() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         let bridge = FakeBridge::new(TextSearch {
             matches: vec![text_match("/project/a.rs", 0, "foo bar")],
             limit_hit: false,
@@ -660,6 +701,7 @@ mod tests {
 
     #[test]
     fn hidden_refilters_cache_without_host_call() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         let bridge = FakeBridge::new(TextSearch {
             matches: vec![text_match("/project/a.rs", 0, "foo"), text_match("/project/.env", 0, "foo")],
             limit_hit: false,
@@ -680,6 +722,7 @@ mod tests {
 
     #[test]
     fn preview_reports_binary_and_hl() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         let search = TextSearch {
             matches: vec![text_match("/project/a.rs", 1, "中文foo")],
             limit_hit: false,
@@ -705,6 +748,7 @@ mod tests {
 
     #[test]
     fn open_maps_to_open_location_line() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         let search = TextSearch {
             matches: vec![text_match("/project/a.rs", 42, "foo")],
             limit_hit: false,
@@ -727,6 +771,7 @@ mod tests {
 
     #[test]
     fn grep_dedups_same_line_matches() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         // 宿主按 occurrence 返回：同一行两个匹配 → 一条结果、id 只到行、hl 覆盖两段
         let search = TextSearch {
             matches: vec![
@@ -763,6 +808,7 @@ mod tests {
 
     #[test]
     fn grep_literal_fast_path_flags_and_hl() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         // 字面量快路径（设计稿 §5.1 第 3 步）：无元字符 → 宿主 TextQuery.regex=false、
         // pattern 原样；含元字符 → regex=true；两种情况 hl 都与本地匹配器一致
         //（on_search 回传的命中行文本含 a.b）
@@ -863,6 +909,7 @@ mod tests {
 
     #[test]
     fn preview_read_error_reports_preview_error() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         // read_file 失败（非 NUL 的 Err，如 NotFound）→ PreviewError 可恢复
         let search = TextSearch {
             matches: vec![text_match("/project/gone.rs", 0, "foo")],
@@ -877,6 +924,7 @@ mod tests {
 
     #[test]
     fn open_error_reports_chinese_message() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         // open_location 失败：发「打开失败」error，弹窗保留
         let search = TextSearch {
             matches: vec![text_match("/project/a.rs", 0, "foo")],
@@ -895,6 +943,7 @@ mod tests {
 
     #[test]
     fn mode_switch_to_grep_calls_host_once_on_cache_miss() {
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
         // files → grep：缓存未命中时宿主恰一次；此后 hidden / mode 往返不再调
         let bridge = FakeBridge::new(TextSearch {
             matches: vec![text_match("/project/a.rs", 0, "foo")],

@@ -20,6 +20,12 @@
   const SPLIT_MAX = 0.6;
   // 输入框占位文案随模式切换
   const PLACEHOLDER = { grep: "输入正则开始搜索", files: "输入文件名模糊匹配" };
+  // 看门狗阈值（真机验收 §4.1.1）：在途查询超 8s 无响应视为插件实例已丢失
+  //（崩溃后宿主 1s 内重启新实例、无会话，在途查询永远无回应）；每 500ms 检查一次
+  const WATCHDOG_MS = 8000;
+  const WATCHDOG_TICK_MS = 500;
+  // 诊断快照的第二发延迟（init 到达后立即与 1.5s 后各一次，§4.1.1）
+  const DIAG_REPEAT_MS = 1500;
 
   /* ---------- 页面状态 ---------- */
 
@@ -34,6 +40,7 @@
     splitRatio: 0.4,    // 左栏占比（init / 拖拽更新）
     previewPath: null,  // 当前预览的相对路径；活动行换到同文件时可立即滚动
     inFlight: false,    // 已发出 query 且未收到匹配 seq 的 results / error（设计稿 §4.3）
+    inFlightSince: null, // 置 inFlight 时的 performance.now()；看门狗超时判定用（§4.1.1）
     pendingText: null,  // 在途时到点的防抖文本；响应到达后立即补发（null = 无积压）
     lastSent: null,     // 最近一次实际发出的查询文本（补发去重用）
   };
@@ -44,6 +51,7 @@
   const input = $("query");
   const splitEl = $("split");
   const listPane = $("list-pane");
+  const previewPane = $("preview-pane");
   const listEl = $("list");
   const listStatus = $("list-status");
   const splitter = $("splitter");
@@ -297,6 +305,7 @@
     state.seq += 1;
     state.lastSent = text;
     state.inFlight = true;
+    state.inFlightSince = performance.now(); // 看门狗起算点（§4.1.1）
     send({ t: "query", q: text, seq: state.seq });
     setListStatus("搜索中…", "busy");
   }
@@ -383,6 +392,24 @@
 
   /* ---------- 入站消息 ---------- */
 
+  // 诊断快照（§4.1.1）：init 到达后立即与 1.5s 后各发一次；Rust 以 Info 写
+  // host::log（IDE 日志可查），用于定位主题 / 字体问题；插件不回复
+  function sendDiag() {
+    const theme = openidea.theme;
+    send({
+      t: "diag",
+      dataTheme: document.documentElement.dataset.theme,
+      themeDark: theme ? theme.dark : null,
+      varCount: theme && theme.vars ? Object.keys(theme.vars).length : 0,
+      bodyColor: getComputedStyle(document.body).color,
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      fontSize: getComputedStyle(document.body).fontSize,
+      fontFamily: getComputedStyle(document.body).fontFamily,
+      dpr: devicePixelRatio,
+      size: [innerWidth, innerHeight],
+    });
+  }
+
   // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated。可重入（弹窗已开时
   // 再运行命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——
   // seq 不回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
@@ -395,6 +422,7 @@
     // 重置查询门控（设计稿 §8：init 可在任意时刻到达）：在途查询属于被丢弃的
     // 旧会话、响应不会再来，不清位会让后续输入永远积压在 pendingText
     state.inFlight = false;
+    state.inFlightSince = null; // 看门狗时间戳一并清（§4.1.1）
     state.pendingText = null;
     state.lastSent = null;
     state.items = [];
@@ -415,6 +443,11 @@
     setPreviewStatus("选择一条结果查看预览", false);
     syncPlaceholder();
     updateFooter();
+    // 重连 / 重入收尾（§4.1.1）：输入框文本保留，非空则重发当前查询完成自愈
+    //（grep 空查询经 dispatchQuery 走本地清空，不发宿主）；随后发诊断快照
+    dispatchQuery(input.value);
+    sendDiag();
+    setTimeout(sendDiag, DIAG_REPEAT_MS);
   }
 
   // results：过期 seq 丢弃（mode / hidden 的重发紧跟新 query，其 seq 必然更新，
@@ -423,6 +456,7 @@
   function onResults(msg) {
     if (msg.seq !== state.seq) return;
     state.inFlight = false; // seq 匹配：本次查询响应到达，收在途位（设计稿 §4.3）
+    state.inFlightSince = null;
     stErr.textContent = ""; // 下一条 results 到达即清除页脚错误槽位
     state.items = Array.isArray(msg.items) ? msg.items : [];
     state.more = msg.more === true;
@@ -492,13 +526,21 @@
     splitter.classList.remove("drag");
   });
 
-  /* ---------- 键位（全部在输入框 keydown，处理的键 preventDefault；设计稿 §4.1） ---------- */
+  /* ---------- 键位（window 级 keydown，冒泡阶段；处理的键 preventDefault；设计稿 §4.1/§4.1.1） ---------- */
 
-  input.addEventListener("keydown", (e) => {
+  // 真机验收 §4.1.1：沙箱页禁止脚本自动聚焦，宿主 bridge 只把无修饰键的按键
+  // 转给 autofocus 字段——挂在输入框上时，弹窗打开后输入框未聚焦的话 Ctrl+j
+  // 等组合键直接落空（还会被当 IDE 快捷键转发）。改挂 window 后处理器先抢回
+  // 焦点再分发；处理的键 preventDefault，宿主 bridge 据 defaultPrevented 不再
+  // 转发给 IDE。
+  window.addEventListener("keydown", (e) => {
     // 中文输入法组合期间（isComposing / keyCode 229）：上屏 Enter、选候选的
     // ↑↓ 一律交还 IME，不得当成命令（设计稿 §4，Safari 系上屏时 isComposing
     // 已为 false 但 keyCode 仍是 229，两个条件都要）
     if (e.isComposing || e.keyCode === 229) return;
+    // 输入框未聚焦（鼠标刚点过列表 / 预览 / 宿主没送到）：先抢回焦点，组合键
+    // 才直接生效；已在输入框上是空操作
+    if (document.activeElement !== input) input.focus();
     // Escape 不拦：交宿主关闭弹窗（README Dialogs：页面不 preventDefault 即宿主处理）
     if (e.key === "Escape") return;
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey;   // 无修饰键
@@ -548,7 +590,13 @@
       return;
     }
     // 其余按键交输入框正常输入
-  });
+  }, false);
+
+  // 鼠标不抢焦点（真机验收 §4.1.1）：列表 / 预览区 mousedown preventDefault，
+  // 阻止默认的聚焦行为——点击后键盘焦点仍在输入框，C-j 等组合键继续可用；
+  // 滚轮滚动不受影响，分隔条拖拽走自己的 pointer 事件
+  listPane.addEventListener("mousedown", (e) => e.preventDefault());
+  previewPane.addEventListener("mousedown", (e) => e.preventDefault());
 
   // 输入变化 → 防抖后发 query
   input.addEventListener("input", scheduleQuery);
@@ -590,6 +638,7 @@
         // 当前在途查询（或与查询无关的 open 失败——无在途时清位是空操作），
         // 清位让后续输入能继续发出
         state.inFlight = false;
+        state.inFlightSince = null;
         if (state.items.length > 0) {
           stErr.textContent = msg.msg || "错误";
         } else {
@@ -613,6 +662,24 @@
 
   applyTheme(openidea.theme);
   openidea.onThemeChange(applyTheme);
-  // 页面就绪：插件回 init（files 模式还会直接推首批 results，seq 从 0 起）
-  send({ t: "ready" });
+  // 页面就绪：插件回 init（files 模式还会直接推首批 results，seq 从 0 起）。
+  // ready 带 mode（N10）：无会话时 Rust 据此按正确模式重建（看门狗重连同款路径）
+  send({ t: "ready", mode: state.mode });
+
+  // 看门狗（N8 / §4.1.1）：在途查询超 WATCHDOG_MS 无响应视为插件实例已丢失
+  //（崩溃后宿主 1s 内重启新实例、无会话，在途查询永远无回应 →「一直搜索中」）。
+  // 清在途位与积压文本，页脚红字提示后重发 ready{mode}：Rust 无会话时按 mode
+  // 重建并回 init + 首批 results，onInit 重置状态并重发当前查询完成自愈。
+  setInterval(() => {
+    if (!state.inFlight) return;
+    if (performance.now() - state.inFlightSince <= WATCHDOG_MS) return;
+    state.inFlight = false;
+    state.inFlightSince = null;
+    state.pendingText = null;
+    // 先清掉「搜索中…」转圈：init 回来前列表区不能一直转圈；grep 模式且
+    // 输入为空时直接显示占位引导语，其余空态文案由 onInit/results 接管
+    setListStatus(state.mode === "grep" && input.value === "" ? PLACEHOLDER.grep : "", "");
+    stErr.textContent = "插件无响应，已重新连接";
+    send({ t: "ready", mode: state.mode });
+  }, WATCHDOG_TICK_MS);
 })();
