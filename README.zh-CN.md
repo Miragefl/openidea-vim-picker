@@ -12,7 +12,7 @@
 - 遵守 `.gitignore`；隐藏文件默认不显示，`Ctrl+g` 切换；`filesExclude` 设置可加自己的排除规则。
 - 全部逻辑跑在插件的 WASM 里，搜索用 OpenIDEA 内置能力——不需要 `rg` / `fzf` 等外部程序。
 - `<leader>,` —— **buffers**：已打开的编辑器（标签页顺序），未保存标 `●`、当前标"当前"；预览用编辑器实时内容；`Enter` 切换过去且不动光标。
-- `<leader>sw` —— **光标词 / 选区 grep**：normal 模式取光标所在词并整词匹配（页脚显示"整词"），visual 模式取选区文本按字面量搜；预填可编辑。
+- `<leader>sw` —— **光标词 / 选区 grep**：normal 模式取光标所在词并整词匹配（页脚显示"整词"），visual 模式预填选区文本，按 grep 规则搜索（含正则元字符时按正则）；预填可编辑。
 - `<leader>sb` —— **lines**：当前文件逐行模糊查找，`Enter` 定位到该行首个命中列。
 - `<leader>sd` / `<leader>sD` —— **diagnostics**：工作区 / 当前文件的 Problems，按 error > warning > info > hint 再按路径行号排序。
 - `<leader>sS` —— **symbols**：宿主索引的工作区符号模糊搜索。

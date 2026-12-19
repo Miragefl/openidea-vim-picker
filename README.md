@@ -12,7 +12,7 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 - Honours `.gitignore`; hidden files are hidden by default and toggled with `Ctrl+g`; a `filesExclude` setting adds your own globs.
 - Everything runs inside the plugin's WASM on top of OpenIDEA's built-in search — no `rg` / `fzf` binaries needed.
 - `<leader>,` — **buffers**: your open editors in tab order; unsaved ones are marked `●`, the active one is marked "current"; the preview uses the editor's live content; `Enter` switches to it without moving the cursor.
-- `<leader>sw` — **cursor word / selection grep**: in normal mode it takes the word under the cursor and matches whole words (the footer shows "whole word"); in visual mode it takes the selected text and searches it literally; the prefilled query stays editable.
+- `<leader>sw` — **cursor word / selection grep**: in normal mode it takes the word under the cursor and matches whole words (the footer shows "whole word"); in visual mode it prefills the selected text and searches it with the grep rules (as a regex when meta-characters are present); the prefilled query stays editable.
 - `<leader>sb` — **lines**: fuzzy search over the lines of the current file; `Enter` jumps to the first match column on that line.
 - `<leader>sd` / `<leader>sD` — **diagnostics**: workspace / current-file Problems, sorted by error > warning > info > hint, then by path and line.
 - `<leader>sS` — **symbols**: fuzzy search over the workspace symbols from the host's index.

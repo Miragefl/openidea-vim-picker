@@ -194,7 +194,8 @@
       row.appendChild(loc);
       if (item.flag) {
         const flag = document.createElement("span");
-        flag.className = "flag";
+        // buffers 未保存的 ● 用 warning 色（R10：tone 由 Rust 随行下发）
+        flag.className = "flag" + (item.tone ? " tone-" + item.tone : "");
         flag.textContent = item.flag;
         row.appendChild(flag);
       }
@@ -347,14 +348,16 @@
   function updateFooter() {
     stMode.textContent = MODE_LABEL[state.mode] || state.mode;
     stCount.textContent = state.items.length > 0 ? state.items.length + " 条" : "";
-    // 截断提示两种来源：结果被 maxResults 截断（grep/files 通用），或
-    // find_files 达上限（filesTruncated，files 模式提示候选不全）
+    // 截断提示两种来源：结果被 maxResults 截断（各模式通用），或 find_files
+    // 达上限（filesTruncated——只在 grep / files 显示，其余模式不建文件索引，
+    // 提示无意义）；「含隐藏文件」同样仅 grep / files（R8/L4 页脚按模式门控）
+    const special = SPECIAL_MODES.has(state.mode);
     stMore.textContent = state.more
       ? "已显示 " + state.items.length + " 条，仍有更多，请细化关键词"
-      : state.filesTruncated
+      : special && state.filesTruncated
         ? "文件列表已截断"
         : "";
-    stHidden.textContent = state.showHidden ? "含隐藏文件" : "";
+    stHidden.textContent = special && state.showHidden ? "含隐藏文件" : "";
     stWw.textContent = state.wholeWord ? "整词" : "";
     stNote.textContent = state.note;
   }
@@ -570,8 +573,14 @@
     state.history = Array.isArray(msg.history) ? msg.history : [];
     state.histIndex = null; // 历史翻看复位：当前输入是新会话的草稿
     state.preCycle = null;
-    // 预填查询（编辑器光标词 / resume 的上次查询）：非空字符串才填，否则清空
-    input.value = typeof msg.q === "string" && msg.q !== "" ? msg.q : "";
+    // 预填 / 恢复查询（H1）：resume 按 msg.q 原样恢复（允许空串）；非 resume
+    // 只有非空字符串才改写——其余情况保留输入框原值（看门狗重连、弹窗已开再
+    // 运行命令时不丢用户正在输入的查询，v0.1.0 的自愈行为）
+    if (msg.resume === true) {
+      input.value = typeof msg.q === "string" ? msg.q : "";
+    } else if (typeof msg.q === "string" && msg.q !== "") {
+      input.value = msg.q;
+    }
     applySplit(clamp(Number(msg.split) || 0.4, SPLIT_MIN, SPLIT_MAX));
     cancelCursor();
     // 重置查询门控（设计稿 §8：init 可在任意时刻到达）：在途查询属于被丢弃的
@@ -599,8 +608,9 @@
       state.resumeActive = Number.isInteger(msg.active) ? msg.active : 0;
     } else {
       state.resumeActive = null;
-      // 重连 / 重入收尾（§4.1.1）：非 resume 才重发当前查询完成自愈（grep 空
-      // 查询经 dispatchQuery 走本地清空，不发宿主）
+      // 重连 / 重入收尾（§4.1.1）：非 resume 重发输入框当前查询完成自愈——
+      // 输入框此时是「预填值（非空时）或被保留的用户查询」（H1：无 q 的 init
+      // 不清空输入框）；grep 空查询经 dispatchQuery 走本地清空，不发宿主
       dispatchQuery(input.value);
     }
     // 随后发诊断快照（立即一次 + 1.5s 后一次，§4.1.1）
@@ -628,8 +638,9 @@
     state.note = typeof msg.note === "string" ? msg.note : "";
     setListStatus("", "");
     renderList();
-    // resume：恢复关闭前的活动行（越界时 setActive 自身兜底不选行）
-    setActive(state.resumeActive ?? (state.items.length > 0 ? 0 : -1));
+    // resume：恢复关闭前的活动行（空列表不留 active=0——R7/L3：重放空
+    // results 时回 -1；越界时 setActive 自身兜底不选行）
+    setActive(state.items.length > 0 ? (state.resumeActive ?? 0) : -1);
     state.resumeActive = null; // 只对 resume 后的首条 results 生效
     // 空列表的空态文案：无输入是模式引导语（diagnostics 为"无诊断"），有输入无结果是无匹配
     if (state.items.length === 0) {

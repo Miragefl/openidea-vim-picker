@@ -167,18 +167,23 @@ pub const RANK_LINES_CAP: usize = 50_000;
 /// - `show_hidden`: 是否包含 dotfile 候选
 /// - `limit`: maxResults，用于 more 判定
 pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: usize) -> Ranked {
-    // 记录 (原始下标, 相对路径)：dotfile 按 show_hidden 滤；返回下标始终指向
-    // 原始 candidates，调用方据此取路径
-    let mut visible: Vec<(usize, &String)> =
-        candidates.iter().enumerate().filter(|(_, c)| show_hidden || !is_hidden(c)).collect();
+    // 记录 (原始下标, 相对路径引用)：dotfile 按 show_hidden 滤；返回下标始终
+    // 指向原始 candidates，调用方据此取路径。排序 / 打分全程持引用（R6/L2：
+    // 不再克隆候选字符串——50k 候选每次查询约省 2 MB 分配）
+    let mut visible: Vec<(usize, &str)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| show_hidden || !is_hidden(c))
+        .map(|(i, c)| (i, c.as_str()))
+        .collect();
     if visible.is_empty() {
         return Ranked { hits: Vec::new(), more: false };
     }
     // 候选先按字母序排好（稳定排序）：空查询按此序返回，非空查询同分并列也依赖它
     visible.sort_by(|a, b| a.1.cmp(b.1));
-    // 打分键拷出（rank_strings 需要自有切片）；下标经 visible 映射回原始 candidates
-    let keys: Vec<String> = visible.iter().map(|(_, k)| (*k).clone()).collect();
-    let ranked = rank_strings(&keys, query, limit);
+    // 打分键引用切片：与传入顺序一一对应，下标经 visible 映射回原始 candidates
+    let keys: Vec<&str> = visible.iter().map(|(_, k)| *k).collect();
+    let ranked = rank_refs(&keys, query, limit);
     Ranked {
         hits: ranked.hits.into_iter().map(|(j, hl)| (visible[j].0, hl)).collect(),
         more: ranked.more,
@@ -186,23 +191,35 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
 }
 
 /// 通用字符串候选打分排序（buffers / diagnostics / symbols 等模式共用，也是
-/// [`rank_files`] 的打分核心）：
+/// [`rank_files`] 的打分入口）：内部只收集 `&str` 引用视图（R6：零克隆），
+/// 打分核心在 [`rank_refs`]。
 /// - 空查询：保持传入顺序取前 `limit`，无高亮（调用方传入前已排好序，或顺序
 ///   本身有语义——buffers 的标签页序）
 /// - 非空查询：nucleo `fuzzy_indices` 打分，分数降序、同分按候选字母序
 /// - `more` = 命中数（空查询为候选总数）超过 `limit`
 pub fn rank_strings(candidates: &[String], query: &str, limit: usize) -> Ranked {
-    if candidates.is_empty() {
+    let keys: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    rank_refs(&keys, query, limit)
+}
+
+/// [`rank_strings`] / [`rank_files`] 的引用打分核心：候选以 `&str` 视图参与
+/// 打分（零克隆），语义与旧实现完全一致。
+/// - 空查询：保持传入顺序取前 `limit`，无高亮
+/// - 非空查询：nucleo 打分，分数降序、同分按候选字母序（`keys` 传入前已排好）
+/// - `more` = 命中数（空查询为候选总数）超过 `limit`
+/// - `keys`: 候选键切片（空查询依赖传入顺序，非空查询的字母序并列也依赖它）
+fn rank_refs(keys: &[&str], query: &str, limit: usize) -> Ranked {
+    if keys.is_empty() {
         return Ranked { hits: Vec::new(), more: false };
     }
     if query.is_empty() {
         // 空查询：传入顺序截断，hl 为空
-        let hits = (0..candidates.len().min(limit)).map(|i| (i, Vec::new())).collect();
-        return Ranked { hits, more: candidates.len() > limit };
+        let hits = (0..keys.len().min(limit)).map(|i| (i, Vec::new())).collect();
+        return Ranked { hits, more: keys.len() > limit };
     }
-    let mut scored = score_candidates(candidates, query, true);
+    let mut scored = score_candidates(keys, query, true);
     // 分数降序、同分按候选字母序；保留全部命中，截断在下方统一做
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| candidates[a.1].cmp(&candidates[b.1])));
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| keys[a.1].cmp(keys[b.1])));
     let more = scored.len() > limit;
     let hits = scored.into_iter().take(limit).map(|(_, j, hl)| (j, hl)).collect();
     Ranked { hits, more }
@@ -221,7 +238,9 @@ pub fn rank_lines(lines: &[String], query: &str, limit: usize) -> (Ranked, bool)
         let hits = (0..scope.len().min(limit)).map(|i| (i, Vec::new())).collect();
         return (Ranked { hits, more: scope.len() > limit }, truncated);
     }
-    let mut scored = score_candidates(scope, query, false);
+    // 引用视图交给打分核心（R6：打分期间不再克隆行文本；仅引用数组本身分配）
+    let refs: Vec<&str> = scope.iter().map(String::as_str).collect();
+    let mut scored = score_candidates(&refs, query, false);
     // 分数降序、同分行号升序（行号即候选下标；与文件行号语义一致）
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let more = scored.len() > limit;
@@ -232,13 +251,14 @@ pub fn rank_lines(lines: &[String], query: &str, limit: usize) -> (Ranked, bool)
 /// 打分中间态：(nucleo 分数, 候选下标, hl)。
 type Scored = Vec<(u16, usize, Vec<(u32, u32)>)>;
 
-/// nucleo 打分核心（[`rank_strings`] / [`rank_lines`] 共用）：对每个候选做
+/// nucleo 打分核心（[`rank_refs`] / [`rank_lines`] 共用）：对每个候选做
 /// 子序列预检 + 模糊打分，返回按候选顺序的 `(score, 下标, hl)`；排序与截断
 /// 交给调用方。
+/// - `candidates`: 候选的引用视图（R6：调用方不再克隆字符串）
 /// - `paths`: true 用 `match_paths` 配置（路径分隔符加分，files / buffers 的
 ///   路径键）；false 用默认配置（行文本、消息等非路径文本）
 /// - `query`: 非空查询（空查询由调用方提前拦截）
-fn score_candidates(candidates: &[String], query: &str, paths: bool) -> Scored {
+fn score_candidates(candidates: &[&str], query: &str, paths: bool) -> Scored {
     // nucleo 0.3.1 崩溃规避（真机验收第二轮修正，IDE 日志 6 次 panic）：该版本
     // 在 Config::DEFAULT（ignore_case=true）下，含大写字母的 needle 遇「ASCII
     // 候选含该序列（大小写混合）」会触发 fuzzy_optimal.rs:37 的

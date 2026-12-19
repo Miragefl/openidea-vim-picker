@@ -1130,7 +1130,8 @@ fn diagnostics_workspace_and_file_entries() {
 }
 
 /// symbols 命令：查询出结果且 kind 透传；空查询回空 results 且不触宿主
-///（无 busy 消息即未调宿主）。
+///（MockHost 无 symbols 调用计数，Busy 只在调宿主前发出 → 以「无 busy」
+/// 断言「未调宿主」）。
 #[test]
 fn symbols_command_passes_kind_and_skips_empty_query() {
     let mock = MockHost::install();
@@ -1149,9 +1150,14 @@ fn symbols_command_passes_kind_and_skips_empty_query() {
     );
     let mut plugin = VimPicker::default();
     open_with(&mut plugin, &mock, "symbols");
-    // 空查询：无 busy（不调宿主）、无首批 results
+    // R11/L7：先真的发一条空查询再断言（未发查询时断言无 busy 属空断言）
+    send(&mut plugin, &mock, r#"{"t":"query","q":"","seq":1}"#);
     let msgs = picker_msgs(&mock);
-    assert!(!msgs.iter().any(|m| matches!(m, Outbound::Busy { .. })), "空查询不调宿主");
+    assert!(!msgs.iter().any(|m| matches!(m, Outbound::Busy { .. })), "空查询不调宿主（无 busy）");
+    assert!(
+        msgs.iter().rev().all(|m| !matches!(m, Outbound::Results { items, .. } if !items.is_empty())),
+        "空查询不出非空 results，实际 {msgs:?}"
+    );
     send(&mut plugin, &mock, r#"{"t":"query","q":"ma","seq":1}"#);
     let msgs = picker_msgs(&mock);
     let Some(Outbound::Results { items, .. }) =
@@ -1257,4 +1263,234 @@ fn ready_without_session_rebuilds_buffers_session() {
     assert_eq!(items.len(), 1, "重建的 buffers 会话照常出候选");
     assert_eq!(items[0].path, "a.rs");
     assert_eq!(mock.revealed_views().len(), reveals_before, "重建不 reveal");
+}
+
+// ---- 审查修正批次（2026-12-19）：R2 / R4 / R5 / R11 / R12 ----
+
+/// R2/H2：buffers 撤权后每次查询都回 error（不得以空 results 盖掉授权指引）。
+#[test]
+fn buffers_init_error_repeats_on_query() {
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    mock.add_file("a.rs", "foo\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "buffers");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，无首批 results，实际 {msgs:?}");
+    // 页面对 init 的自发空查询：Rust 回 error 而非空 results
+    send(&mut plugin, &mock, r#"{"t":"query","q":"","seq":1}"#);
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(msgs.last(), Some(Outbound::Error { msg }) if msg.contains("需要授权 editor.read")),
+        "空查询应仍回 error，实际 {msgs:?}"
+    );
+    assert!(
+        msgs[2..].iter().all(|m| !matches!(m, Outbound::Results { .. })),
+        "不得回空 results 盖掉错误，实际 {msgs:?}"
+    );
+}
+
+/// R2/H2：diagnostics-file 无焦点编辑器 → 每次查询回「需要先聚焦一个编辑器」。
+#[test]
+fn diagnostics_file_no_editor_repeats_error_on_query() {
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file"); // 无焦点编辑器 → NoEditor
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，实际 {msgs:?}");
+    assert!(
+        matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要先聚焦一个编辑器")),
+        "实际 {msgs:?}"
+    );
+    send(&mut plugin, &mock, r#"{"t":"query","q":"","seq":1}"#);
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(msgs.last(), Some(Outbound::Error { msg }) if msg.contains("需要先聚焦一个编辑器")),
+        "空查询应仍回 error，实际 {msgs:?}"
+    );
+    assert!(
+        msgs[2..].iter().all(|m| !matches!(m, Outbound::Results { .. })),
+        "不得回空 results 盖掉错误，实际 {msgs:?}"
+    );
+}
+
+/// R4/M2：弹窗已开再运行命令 → 旧会话先退役（记历史、入 last_session），
+/// 不静默丢弃；随后 closed / resume 链恢复的是最后退役的会话。
+#[test]
+fn reopened_command_retires_current_session() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    // 弹窗未关：直接运行 buffers 命令
+    plugin.run_command("buffers", &mock.invocation(), None).unwrap();
+    assert_eq!(
+        mock.storage()
+            .get("history.grep")
+            .map(|raw| openidea_vim_picker::history::parse(Some(raw.clone()))),
+        Some(vec!["foo".to_string()]),
+        "重入时旧 grep 会话应记历史（M2）"
+    );
+    // 用户关闭弹窗：buffers 会话（q 为空）退役为 last_session
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    // resume：恢复的是最后退役的 buffers 会话
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { mode, resume, .. }) = msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. }))
+    else {
+        panic!("应有 resume 的 init，实际 {msgs:?}");
+    };
+    assert_eq!(*mode, Mode::Buffers, "恢复的是最后退役的 buffers 会话");
+    assert!(*resume);
+}
+
+/// R4/M2：弹窗已开时 resume → 当前会话先退役（记历史），resume 会话接管。
+#[test]
+fn resume_while_open_retires_current_session() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\nbar\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    // 关闭（S1 → last_session）→ 再开（S2，弹窗开着）→ 查询 bar
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"bar","seq":1}"#);
+    // 弹窗已开时 resume S1：S2 先退役（q=bar 记入历史），S1 的 init + results 直发页面
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { resume, q, .. }) = msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. }))
+    else {
+        panic!("应有 resume 的 init，实际 {msgs:?}");
+    };
+    assert!(*resume);
+    assert_eq!(q.as_deref(), Some("foo"), "恢复的是 S1 的查询");
+    assert_eq!(
+        mock.storage()
+            .get("history.grep")
+            .map(|raw| openidea_vim_picker::history::parse(Some(raw.clone()))),
+        Some(vec!["foo".to_string(), "bar".to_string()]),
+        "弹窗已开 resume 应先退役当前会话（S2 的 bar 记入历史）"
+    );
+    // 关闭（S1' → last_session）→ resume：链路仍然成立
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { resume, q, .. }) = msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. }))
+    else {
+        panic!("应有 resume 的 init，实际 {msgs:?}");
+    };
+    assert!(*resume && q.as_deref() == Some("foo"), "退役链路后 resume 仍恢复 S1 的查询，实际 {msgs:?}");
+}
+
+/// R5/L1：buffers 入口跳过 find_files——50k 文件（宿主必截断）下
+/// init.filesTruncated 仍为 false（截断标志不再渗到这些模式）。
+#[test]
+fn buffers_command_skips_find_files() {
+    let mock = MockHost::install();
+    for i in 0..50_001 {
+        mock.add_file(&format!("f{i:05}.rs"), "");
+    }
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "buffers");
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { files_truncated, .. }) = msgs.first() else {
+        panic!("应有 init，实际 {msgs:?}");
+    };
+    assert!(!*files_truncated, "buffers 不建文件索引：filesTruncated 应为 false");
+}
+
+/// R12c：lines / grep-word 在 editor.read 撤权下取样失败 → init_error 授权
+/// 指引（Init + Error，无首批 results）。
+#[test]
+fn lines_and_grep_word_denied_degrade_with_init_error() {
+    for command in ["lines", "grep-word"] {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+        mock.add_file("a.rs", "fn a() {}\n");
+        let mut plugin = VimPicker::default();
+        open_with(&mut plugin, &mock, command);
+        let msgs = picker_msgs(&mock);
+        assert_eq!(msgs.len(), 2, "{command}: Init + Error，实际 {msgs:?}");
+        assert!(
+            matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要授权 editor.read")),
+            "{command} 实际 {msgs:?}"
+        );
+    }
+}
+
+/// R12d：无会话 ready{mode} 重建 lines / diagnostics / symbols / grep 各模式，
+/// 出站形态正确（diagnostics 退化为工作区入口）。
+#[test]
+fn ready_without_session_rebuilds_lines_diagnostics_symbols_grep() {
+    use openidea_plugin::{Diagnostic, Severity};
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\nlet foo = 1;\n", &[]);
+    mock.add_file("a.rs", "fn a() {}\nlet foo = 1;\n");
+    openidea_plugin::host::publish_diagnostics(
+        "/project/a.rs",
+        &[Diagnostic::new(
+            Range::new(Position::new(1, 4), Position::new(1, 5)),
+            Severity::Warning,
+            "warn a",
+        )],
+    )
+    .unwrap();
+    let mut plugin = VimPicker::default();
+    let mut seen = 0usize; // 已消费的消息数（picker_msgs 是累积快照，逐段切片断言）
+
+    // lines：查询驱动，重建只出 init
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"lines"}"#);
+    let msgs: Vec<Outbound> = picker_msgs(&mock).split_off(seen);
+    seen += msgs.len();
+    assert!(matches!(msgs.last(), Some(Outbound::Init { mode: Mode::Lines, .. })), "lines 只出 init，实际 {msgs:?}");
+    assert_eq!(msgs.len(), 1, "lines 重建只有一条 init，实际 {msgs:?}");
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+
+    // diagnostics：退化为工作区入口（init.mode 仍 diagnostics）+ 首批 results
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"diagnostics"}"#);
+    let msgs: Vec<Outbound> = picker_msgs(&mock).split_off(seen);
+    seen += msgs.len();
+    assert_eq!(msgs.len(), 2, "diagnostics 出 [Init, Results]，实际 {msgs:?}");
+    assert!(matches!(&msgs[0], Outbound::Init { mode: Mode::Diagnostics, .. }));
+    let Some(Outbound::Results { mode, items, .. }) = msgs.last() else {
+        panic!("应有首批 results，实际 {msgs:?}");
+    };
+    assert_eq!(*mode, Mode::Diagnostics);
+    assert_eq!(items.len(), 1, "工作区入口列出全部诊断");
+    assert_eq!(items[0].text.as_deref(), Some("warn a"));
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+
+    // symbols：查询驱动，只出 init
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"symbols"}"#);
+    let msgs: Vec<Outbound> = picker_msgs(&mock).split_off(seen);
+    seen += msgs.len();
+    assert!(matches!(msgs.last(), Some(Outbound::Init { mode: Mode::Symbols, .. })));
+    assert_eq!(msgs.len(), 1, "symbols 重建只有一条 init，实际 {msgs:?}");
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+
+    // grep：只出 init
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"grep"}"#);
+    let msgs: Vec<Outbound> = picker_msgs(&mock).split_off(seen);
+    assert!(matches!(msgs.last(), Some(Outbound::Init { mode: Mode::Grep, .. })));
+    assert_eq!(msgs.len(), 1, "grep 重建只有一条 init，实际 {msgs:?}");
 }

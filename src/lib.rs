@@ -156,6 +156,19 @@ impl HostBridge for RealHost<'_> {
 }
 
 impl VimPicker {
+    /// 会话退役（R4/M2）：记录查询历史后挪入 `last_session`（resume 命令的
+    /// 恢复源）。closed、弹窗已开时再运行命令、弹窗已开时 resume 三处共用
+    /// ——任何替换路径都不得静默丢弃当前会话（设计稿 §4.7 只保留最近一次）。
+    /// - `session`: 被替换的旧会话
+    /// - `ctx`: 调用上下文（record_history 的 storage 通道不需要项目句柄）
+    fn retire(&mut self, mut session: Session, ctx: &Invocation) {
+        let project = ctx.project();
+        let bridge = RealHost { project: project.as_ref() };
+        // storage 通道不需要项目句柄；保存失败静默（历史丢失不影响主流程）
+        session.record_history(&bridge);
+        self.last_session = Some(session);
+    }
+
     /// 命令入口：无项目报错（resume 除外——会话里已有 root，不要求当前有
     /// 项目）；未知 id 报 NotFound；有项目时按命令的取数需求建会话并打开弹窗。
     /// - `id`: 命令 id（grep / files / symbols / grep-word / buffers / lines /
@@ -177,8 +190,12 @@ impl VimPicker {
         // 弹窗是否已开着（closed 事件才置 None）
         let reopened = self.session.is_some();
         if reopened {
-            // 弹窗已打开时再次运行命令（设计稿 §8）：宿主对已打开弹窗 reveal
-            // 无效果、页面不会重发 ready —— 直接把 init + 首批 results post 给页面
+            // 弹窗已打开时再次运行命令（设计稿 §8）：先退役当前会话（R4/M2：
+            // 记历史、挪入 last_session，不静默丢弃），再 post init + 首批
+            // results——宿主对已打开弹窗 reveal 无效果、页面不会重发 ready
+            if let Some(old) = self.session.take() {
+                self.retire(old, ctx);
+            }
             self.post_initial(session, Some(project))?;
         } else {
             self.session = Some(session);
@@ -188,8 +205,9 @@ impl VimPicker {
     }
 
     /// resume 命令：恢复上一次关闭的会话。无可恢复会话时发 Info 通知（通知
-    /// 失败静默，不影响命令结果）；弹窗仍开时直接 post init + results，否则
-    /// 接管为当前会话并 reveal（页面 ready 后走会话的 resume 路径）。
+    /// 失败静默，不影响命令结果）；弹窗仍开时先退役当前会话再直接 post
+    /// init + results，否则接管为当前会话并 reveal（页面 ready 后走会话的
+    /// resume 路径）。
     /// - `ctx`: 调用上下文（弹窗仍开时 post_initial 需要项目句柄读 storage）
     fn resume_last_session(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let Some(mut session) = self.last_session.take() else {
@@ -199,7 +217,11 @@ impl VimPicker {
         // 标记 resume：init 将重放上次的查询、结果与活动行（不调宿主不重算）
         session.set_resuming();
         if self.session.is_some() {
-            // 弹窗已开：不 reveal，直接把 resume 的 init + results post 给页面
+            // 弹窗已开：先退役当前会话（R4/M2：不静默丢弃），不 reveal，直接
+            // 把 resume 的 init + results post 给页面
+            if let Some(current) = self.session.take() {
+                self.retire(current, ctx);
+            }
             self.post_initial(session, ctx.project())?;
         } else {
             self.session = Some(session);
@@ -224,21 +246,38 @@ impl VimPicker {
     ) -> Result<session::Session, Error> {
         let settings = Settings::load();
         let root = project.root()?;
-        // find_files 一次：成功 → 经纯函数拆出 (allowlist, 候选, 截断标志)；
-        // 失败 → allowlist=None（grep 退回宿主语义），files 模式发 error
-        let (index, find_error) = match project.find_files("**/*", FIND_LIMIT) {
-            Ok(files) => {
-                (session::build_file_index(&files, &root, &settings.exclude, FIND_LIMIT), None)
+        // find_files 只有 grep / files（grep-word 同为 grep 模式）用到索引：
+        // 其余模式 Tab 不可达，白名单 / 候选 / 截断标志都用不上——跳过目录
+        // 遍历（R5/L1），find_error 也不设（filesTruncated 不渗到这些模式的页脚）
+        let (index, find_error) = if matches!(mode, Mode::Grep | Mode::Files) {
+            match project.find_files("**/*", FIND_LIMIT) {
+                // 成功 → 经纯函数拆出 (allowlist, 候选, 截断标志)
+                Ok(files) => (
+                    session::build_file_index(&files, &root, &settings.exclude, FIND_LIMIT),
+                    None,
+                ),
+                // 失败 → allowlist=None（grep 退回宿主语义），files 模式发 error
+                Err(e) => (
+                    session::FileIndex {
+                        allowlist: None,
+                        candidates: Vec::new(),
+                        candidate_abs: Vec::new(),
+                        truncated: false,
+                    },
+                    Some(format!("文件列表获取失败：{e}")),
+                ),
             }
-            Err(e) => (
+        } else {
+            // 非 grep / files 入口：空索引（白名单 None、候选空、未截断）
+            (
                 session::FileIndex {
                     allowlist: None,
                     candidates: Vec::new(),
                     candidate_abs: Vec::new(),
                     truncated: false,
                 },
-                Some(format!("文件列表获取失败：{e}")),
-            ),
+                None,
+            )
         };
         let extra = self.sample_extra(mode, project, inv, &root, launch);
         Ok(Session::new(mode, settings, root, index, find_error, extra))
@@ -382,15 +421,11 @@ impl Views for VimPicker {
         if view != DIALOG_ID {
             return Err(Error::NotFound(format!("view {view}")));
         }
-        // 弹窗关闭（Esc / 点外部 / dialog.close()）：会话记一次历史后暂存为
-        // last_session（resume 命令的恢复源），当前会话清空
+        // 弹窗关闭（Esc / 点外部 / dialog.close()）：会话退役（R4/M2——记一次
+        // 历史后暂存为 last_session，与重入 / resume 共用 retire），当前会话清空
         if event.closed() {
-            if let Some(mut session) = self.session.take() {
-                let project = ctx.project();
-                let bridge = RealHost { project: project.as_ref() };
-                // storage 通道不需要项目句柄；保存失败静默（历史丢失不影响主流程）
-                session.record_history(&bridge);
-                self.last_session = Some(session);
+            if let Some(session) = self.session.take() {
+                self.retire(session, ctx);
             }
             return Ok(());
         }
