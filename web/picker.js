@@ -375,24 +375,10 @@
     send({ t: "open", id: item.id });
   }
 
-  // Ctrl+u / Ctrl+d：预览上 / 下滚半屏
+  // Ctrl+u / Ctrl+d / Ctrl+n / Ctrl+p：预览半屏滚动（u / p 向上、d / n 向下；
+  // fzf-lua preview-down/up 习惯，设计稿 §4.1）
   function scrollPreviewHalf(dir) {
     previewEl.scrollTop += (dir * previewEl.clientHeight) / 2;
-  }
-
-  // 预览一行的高度：优先取已渲染行元素的实际高度；无行（空预览）时用
-  // 预览的行高计算值估算，再退回字号 × 1.5（与 CSS line-height 一致）
-  function previewLineHeight() {
-    const row = previewEl.querySelector(".pv-row");
-    if (row) return row.getBoundingClientRect().height;
-    const cs = getComputedStyle(previewEl);
-    const lh = parseFloat(cs.lineHeight);
-    return Number.isFinite(lh) ? lh : parseFloat(cs.fontSize) * 1.5;
-  }
-
-  // Ctrl+n / Ctrl+p：预览下 / 上滚一行（fzf-lua 习惯，设计稿 §4.1；列表移动用 C-j/C-k）
-  function scrollPreviewLine(dir) {
-    previewEl.scrollTop += dir * previewLineHeight();
   }
 
   /* ---------- 入站消息 ---------- */
@@ -519,10 +505,10 @@
     const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey; // 仅 Ctrl
     // Ctrl+字母统一小写比较（Caps Lock 下 e.key 是大写，toLowerCase 后仍生效）
     const k = e.key.toLowerCase();
-    // Ctrl+n / Ctrl+p：预览下 / 上滚一行（fzf-lua 习惯；不移动列表，设计稿 §4.1）
+    // Ctrl+n / Ctrl+p：预览下 / 上滚半屏（fzf-lua preview-down/up 习惯；不移动列表，设计稿 §4.1）
     if (ctrlOnly && (k === "n" || k === "p")) {
       e.preventDefault();
-      scrollPreviewLine(k === "n" ? 1 : -1);
+      scrollPreviewHalf(k === "n" ? 1 : -1);
       return;
     }
     // Ctrl+j / Ctrl+k：活动行下 / 上（Telescope insert 默认）
