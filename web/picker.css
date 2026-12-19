@@ -1,0 +1,248 @@
+/* openidea-vim-picker 弹窗页样式（设计稿 §4）。
+ *
+ * 页面运行在 sandbox iframe：只加载同目录文件，无网络、无外链。
+ * 颜色策略：宿主 IDE 控件色变量（--openidea-*）优先；宿主没有的
+ * （活动行底色、匹配高亮、预览行号）按 html[data-theme="dark|light"] 各写一套
+ * 显式值，data-theme 由 picker.js 依据 openidea.theme.dark 维护。 */
+
+/* 宿主变量覆盖不到的颜色；默认暗色，light 主题整组覆盖 */
+html {
+  --picker-active: rgba(255, 255, 255, 0.10); /* 活动行 / 预览居中行底色 */
+  --picker-hl-bg: rgba(122, 162, 247, 0.30);  /* 匹配高亮底色 */
+  --picker-hl-fg: #e8f1ff;                    /* 匹配高亮文字 */
+  --picker-ln: #6e6e7a;                       /* 预览行号栏文字 */
+}
+html[data-theme="light"] {
+  --picker-active: rgba(0, 0, 0, 0.08);
+  --picker-hl-bg: rgba(26, 86, 196, 0.16);
+  --picker-hl-fg: #123d8f;
+  --picker-ln: #96969f;
+}
+
+/* JS 用 hidden 属性切换列表 / 预览与状态层，这里保证它压过一切 display */
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+/* 整页竖排三段：输入框 / 左右分栏 / 页脚。
+   文字颜色与 UI 字体宿主已注入 body，这里不重复；frame 透明，body 用 IDE 表面色。 */
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--openidea-bg, transparent);
+}
+
+/* ---- 顶部输入框：宿主字段控件的外观与尺寸 ---- */
+#query {
+  flex: none;
+  box-sizing: border-box;
+  height: var(--openidea-h-field, 28px);
+  padding: 0 8px;
+  color: var(--openidea-fg, inherit);
+  background: var(--openidea-bg-field, var(--openidea-bg-input, transparent));
+  border: 1px solid var(--openidea-border-button, var(--openidea-border, rgba(128, 128, 128, 0.4)));
+  border-radius: var(--openidea-radius-control, 6px);
+  outline: none;
+}
+/* 聚焦态换宿主焦点色 */
+#query:focus {
+  border-color: var(--openidea-focus-ring, var(--openidea-accent, #4a7dff));
+}
+
+/* ---- 中部左右分栏：左列表 / 分隔条 / 右预览 ---- */
+#split {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+#list-pane {
+  /* 初始 40%；init / 拖拽时 JS 覆写为 calc(r*100% - r*5px)，精确扣除分隔条自身宽度 */
+  flex: 0 0 calc(40% - 2px);
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+#preview-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 分隔条：5px 拖拽热区，中缝 1px；悬停 / 拖拽中加粗并换宿主焦点色 */
+#splitter {
+  flex: none;
+  width: 5px;
+  position: relative;
+  cursor: col-resize;
+  touch-action: none; /* 拖拽期间不让触摸滚动劫持 pointermove */
+}
+#splitter::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--openidea-border, rgba(128, 128, 128, 0.35));
+}
+#splitter:hover::before,
+#splitter.drag::before {
+  left: 1px;
+  width: 3px;
+  background: var(--openidea-focus-ring, var(--openidea-accent, #4a7dff));
+}
+
+/* ---- 结果列表 ---- */
+#list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+/* 行高与宿主原生列表一致 */
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  height: var(--openidea-list-row-height, 24px);
+  line-height: var(--openidea-list-row-height, 24px);
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.row:hover { background: var(--openidea-bg-toolbar-hover, transparent); }
+/* 活动行整行高亮（无宿主变量，走 data-theme 两套显式值） */
+.row.active { background: var(--picker-active); }
+/* grep：匹配行文本占主位，超长省略 */
+.row .txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 路径:行号 弱化暗色，超长省略 */
+.row .loc {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
+  font-size: 11px;
+}
+/* files：路径是唯一内容也是匹配对象，恢复正常前景色 */
+.row.file .loc {
+  color: inherit;
+  font-size: inherit;
+  max-width: 100%;
+}
+/* 匹配高亮区间（hl，按 UTF-16 下标切分出的 .hl span） */
+.hl {
+  background: var(--picker-hl-bg);
+  color: var(--picker-hl-fg);
+  border-radius: 2px;
+}
+
+/* ---- 状态层：列表空态 / 搜索中 / 错误，预览占位 / 错误（绝对定位覆盖各自面板） ---- */
+#list-status,
+#preview-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 12px;
+  text-align: center;
+  white-space: pre-wrap;
+  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
+  pointer-events: none; /* 状态层不挡分隔条拖拽 */
+}
+/* 错误态红字 */
+#list-status.err,
+#preview-status.err { color: var(--openidea-danger, #e5534b); }
+
+/* 搜索中转圈（页面本地驱动：发 query 置位，results / error 清除） */
+.spin {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--openidea-border, rgba(128, 128, 128, 0.4));
+  border-top-color: var(--openidea-fg-faint, currentColor);
+  border-radius: 50%;
+  animation: picker-spin 0.8s linear infinite;
+}
+@keyframes picker-spin {
+  to { transform: rotate(360deg); }
+}
+/* 尊重系统"减少动态效果" */
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+}
+
+/* ---- 预览：等宽字体 + 行号栏 ---- */
+#preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--openidea-font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+}
+/* 大文件提示：钉在预览顶部，滚动不丢 */
+.pv-big {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 3px 10px;
+  background: var(--openidea-bg, transparent);
+  color: var(--openidea-warning, #d7a65f);
+  font-family: var(--openidea-font-ui, sans-serif);
+  font-size: 11px;
+}
+/* 预览行：行号 + 内容；pre 保留原始空白与缩进 */
+.pv-row {
+  display: flex;
+  white-space: pre;
+}
+/* 需居中的匹配行：整行标底色 */
+.pv-row.center { background: var(--picker-active); }
+/* 行号栏：固定宽右对齐；横向滚动时钉在左侧，底色遮住底下内容 */
+.pv-ln {
+  flex: none;
+  width: 52px;
+  padding-right: 10px;
+  text-align: right;
+  color: var(--picker-ln);
+  user-select: none;
+  position: sticky;
+  left: 0;
+  background: var(--openidea-bg, transparent);
+}
+/* 行内容：不收缩保证横向滚动完整，行尾留边 */
+.pv-code {
+  flex: 1 0 auto;
+  padding-right: 12px;
+}
+
+/* ---- 页脚：模式 / 条数 / 截断提示 / 隐藏文件状态 / 错误槽位 ---- */
+#status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 20px;
+  padding: 0 2px;
+  white-space: nowrap;
+  color: var(--openidea-fg-faint, var(--openidea-fg-muted));
+  font-size: 11px;
+}
+#st-mode { color: var(--openidea-fg-muted, inherit); }
+#st-more { color: var(--openidea-warning, #d7a65f); }
+/* 错误槽位红字：有结果行时错误不藏列表，改放这里（下一条 results 清除） */
+#st-err { color: var(--openidea-danger, #e5534b); }

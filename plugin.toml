@@ -3,16 +3,16 @@ name = "Vim Picker"
 version = "0.1.0"
 description = "Telescope-style search popup: regex grep and fuzzy file finder with a preview pane, opened from Vim leader mappings."
 authors = []
-# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
-# vcs, ai, frameworks, tools, other.
+# 市场分类（最多 3 个）：languages、themes、icon-themes、linters、
+# vcs、ai、frameworks、tools、other。
 categories = ["tools"]
 # popup 弹窗需要 API 1.21
 engines.openidea = "^1.21"
-# Built by `openidea-plugin build`. The code is loaded the first time one of
-# its commands runs; the commands below show in Find Action before that.
+# 由 `openidea-plugin build` 产出。代码在命令首次运行时加载；
+# 此前下方命令会先出现在 Find Action 里。
 wasm = "dist/plugin.wasm"
 
-# What the code may do. The user approves these when installing.
+# 代码可做的事情，安装时由用户批准。
 # v0.1.61 实际的 capability 模型只有 project.read / storage 等枚举项：
 # search_text / find_files / read_file / stat / open_location 均由 project.read
 # 门控，setting 无需 capability（设计稿 §9 里的 workspace.* / views.open-location /

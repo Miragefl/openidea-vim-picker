@@ -1,0 +1,544 @@
+/* openidea-vim-picker 弹窗页面逻辑。
+ *
+ * 职责边界（设计稿 §3）：本页只做 DOM 渲染、按键转消息、分隔条拖拽；
+ * 过滤、打分、排序、预览开窗、正则校验全部在 Rust 侧（src/session.rs）。
+ * 协议字段与 src/proto.rs 一一对应，行号与偏移均为 0-based、UTF-16 code unit。
+ * 页面 API 形态照 README "Web views" 与 fixtures 示例：onMessage 回调收文本、
+ * 自行 JSON.parse；openidea.theme 为 { dark, vars }；弹窗页才有 openidea.dialog。
+ */
+(() => {
+  "use strict";
+
+  /* ---------- 常量 ---------- */
+
+  // query / cursor 的防抖窗口（WASM 插件侧无定时器，防抖一律在页面，设计稿 §6）
+  const DEBOUNCE_MS = 150;
+  // 左栏占比范围（与 Rust SPLIT_RANGE 一致；storage 记忆由 Rust 在 split 消息里完成）
+  const SPLIT_MIN = 0.2;
+  const SPLIT_MAX = 0.6;
+  // 输入框占位文案随模式切换
+  const PLACEHOLDER = { grep: "输入正则开始搜索", files: "输入文件名模糊匹配" };
+
+  /* ---------- 页面状态 ---------- */
+
+  const state = {
+    mode: "grep",       // 当前模式："grep" | "files"
+    showHidden: false,  // 隐藏文件开关（本地镜像；Ctrl+g 翻转并发 hidden 消息）
+    seq: 0,             // 已发出的最大 query seq；results.seq 与之不等即过期丢弃
+    items: [],          // 当前列表条目（results.items 原样）
+    more: false,        // 结果被截断（页脚提示）
+    filesTruncated: false, // find_files 达上限被宿主截断（init 推来，页脚提示）
+    active: -1,         // 活动行下标，-1 表示无
+    splitRatio: 0.4,    // 左栏占比（init / 拖拽更新）
+    previewPath: null,  // 当前预览的相对路径；活动行换到同文件时可立即滚动
+  };
+
+  /* ---------- DOM 引用 ---------- */
+
+  const $ = (id) => document.getElementById(id);
+  const input = $("query");
+  const splitEl = $("split");
+  const listPane = $("list-pane");
+  const listEl = $("list");
+  const listStatus = $("list-status");
+  const splitter = $("splitter");
+  const previewEl = $("preview");
+  const previewStatus = $("preview-status");
+  const stMode = $("st-mode");
+  const stCount = $("st-count");
+  const stMore = $("st-more");
+  const stHidden = $("st-hidden");
+  const stErr = $("st-err"); // 页脚错误槽位（红字）：有结果行时 error 不藏列表
+
+  /* ---------- 小工具 ---------- */
+
+  // 向插件发一条 JSON 文本消息（页面 → 插件唯一通道）
+  function send(msg) {
+    openidea.postMessage(JSON.stringify(msg));
+  }
+
+  // 防抖：最后一次调用后 ms 毫秒才真正执行
+  function debounce(fn, ms) {
+    let timer = 0;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), ms);
+    };
+  }
+
+  // 钳制到 [lo, hi]
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+  // 归并高亮区间：钳到文本长度、丢弃空区间、按起点排序并去掉重叠部分。
+  // Rust 侧产物本就有序不重叠，这里只为渲染健壮。
+  function mergeRanges(ranges, len) {
+    const sorted = ranges
+      .map((r) => [clamp(r[0], 0, len), clamp(r[1], 0, len)])
+      .filter(([s, e]) => e > s)
+      .sort((a, b) => a[0] - b[0]);
+    const out = [];
+    let last = 0; // 已被前一个区间消费到的下标
+    for (const [s, e] of sorted) {
+      const start = Math.max(s, last);
+      if (start < e) {
+        out.push([start, e]);
+        last = e;
+      }
+    }
+    return out;
+  }
+
+  // 把 text 按高亮区间切段追加到 parent：区间内包 .hl span，区间外用纯文本节点。
+  // 全程 textContent / createTextNode，不用 innerHTML（结果文本不可信）；
+  // String.slice 按 UTF-16 code unit 切，与协议下标语义一致（中文 / emoji 正确）。
+  function appendHighlighted(parent, text, ranges) {
+    let pos = 0;
+    for (const [s, e] of mergeRanges(ranges, text.length)) {
+      if (s > pos) parent.appendChild(document.createTextNode(text.slice(pos, s)));
+      const span = document.createElement("span");
+      span.className = "hl";
+      span.textContent = text.slice(s, e);
+      parent.appendChild(span);
+      pos = e;
+    }
+    if (pos < text.length) parent.appendChild(document.createTextNode(text.slice(pos)));
+  }
+
+  /* ---------- 列表渲染 ---------- */
+
+  // 列表状态层：空态 / 搜索中 / 错误三态共用；text 为空 = 隐藏状态层、露出列表。
+  // kind："busy" 带转圈；"error" 红字；其他为普通提示。
+  function setListStatus(text, kind) {
+    listStatus.classList.toggle("busy", kind === "busy");
+    listStatus.classList.toggle("err", kind === "error");
+    // 重建内容：busy 先插转圈图标，字幕一律文本节点（不用 innerHTML）
+    listStatus.replaceChildren();
+    if (kind === "busy") {
+      const spin = document.createElement("div");
+      spin.className = "spin";
+      listStatus.appendChild(spin);
+    }
+    listStatus.appendChild(document.createTextNode(text));
+    const show = text !== "";
+    listStatus.hidden = !show;
+    listEl.hidden = show; // 状态层显示时藏起列表，避免旧结果透出
+  }
+
+  // 重建整份列表（maxResults 上限几百行，全量重建足够快）
+  function renderList() {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < state.items.length; i++) frag.appendChild(renderRow(state.items[i]));
+    listEl.replaceChildren(frag);
+  }
+
+  // 一条结果行：grep = 文本（hl）左 + "路径:行号" 右；files = 仅路径（hl 作用于路径）
+  function renderRow(item) {
+    const row = document.createElement("div");
+    row.className = "row" + (item.text == null ? " file" : "");
+    row.dataset.id = item.id;
+    if (item.text == null) {
+      // files 模式：路径即内容，正常前景色
+      const loc = document.createElement("span");
+      loc.className = "loc";
+      appendHighlighted(loc, item.path, item.hl);
+      row.appendChild(loc);
+    } else {
+      // grep 模式：匹配行文本占主位
+      const txt = document.createElement("span");
+      txt.className = "txt";
+      appendHighlighted(txt, item.text, item.hl);
+      const loc = document.createElement("span");
+      loc.className = "loc";
+      // 行号展示 +1（协议 0-based）
+      loc.textContent = item.path + ":" + (item.line + 1);
+      row.append(txt, loc);
+    }
+    return row;
+  }
+
+  /* ---------- 活动行与预览联动 ---------- */
+
+  let cursorTimer = 0;
+  // 活动行 id → cursor 消息（150ms 防抖合并连续移动）
+  function sendCursorSoon(id) {
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(() => send({ t: "cursor", id }), DEBOUNCE_MS);
+  }
+  // 取消排队中的 cursor（列表清空 / 更换时），防止 Rust 侧结果表已换后回"未知的结果 id"
+  function cancelCursor() {
+    clearTimeout(cursorTimer);
+  }
+
+  // 切换活动行：更新高亮、滚动可见、同文件预览立即滚动、150ms 后发 cursor
+  function setActive(index) {
+    state.active = index;
+    const prev = listEl.querySelector(".row.active");
+    if (prev) prev.classList.remove("active");
+    if (index < 0) {
+      cancelCursor();
+      return;
+    }
+    const row = listEl.children[index];
+    if (!row) return;
+    row.classList.add("active");
+    row.scrollIntoView({ block: "nearest" }); // 活动行保持可见
+    const item = state.items[index];
+    if (item) {
+      // 已展示的就是该文件的预览 → 不等 Rust 回包，先滚到活动行位置
+      if (state.previewPath === item.path && item.line != null) {
+        scrollPreviewToLine(item.line);
+      }
+      sendCursorSoon(item.id);
+    }
+  }
+
+  // 活动行上 / 下移一格（首尾不循环，越界停住）
+  function moveActive(delta) {
+    if (state.items.length === 0) return;
+    const index = state.active + delta;
+    if (index < 0 || index >= state.items.length) return;
+    setActive(index);
+  }
+
+  /* ---------- 预览渲染 ---------- */
+
+  // 把预览滚到指定 0-based 文件行（居中显示）
+  function scrollPreviewToLine(n) {
+    const row = previewEl.querySelector('.pv-row[data-n="' + n + '"]');
+    if (row) row.scrollIntoView({ block: "center" });
+  }
+
+  // 预览状态层：占位提示 / previewError 文案；text 为空 = 隐藏状态层、露出预览
+  function setPreviewStatus(text, isErr) {
+    previewStatus.classList.toggle("err", isErr === true);
+    previewStatus.textContent = text;
+    const show = text !== "";
+    previewStatus.hidden = !show;
+    previewEl.hidden = show; // 有状态（占位 / 错误）时藏起预览内容区
+  }
+
+  // 渲染预览：big 横幅（sticky 顶部）+ 行号 / 内容行，居中行标底色，按行套 hl
+  function renderPreview(msg) {
+    state.previewPath = msg.path;
+    if (msg.lines.length === 0) {
+      // 空文件：Rust 发 lines=[]，给一句明确提示而不是空白
+      previewEl.replaceChildren();
+      setPreviewStatus("（空文件）", false);
+      return;
+    }
+    setPreviewStatus("");
+    // hl 先按行分组一次，避免每行全量过滤
+    const byLine = new Map();
+    for (const h of msg.hl) {
+      const arr = byLine.get(h.line);
+      if (arr) arr.push([h.col, h.col + h.len]);
+      else byLine.set(h.line, [[h.col, h.col + h.len]]);
+    }
+    const frag = document.createDocumentFragment();
+    if (msg.big) {
+      // 大文件只发了居中行附近的窗口
+      const tip = document.createElement("div");
+      tip.className = "pv-big";
+      tip.textContent = "大文件，仅显示附近";
+      frag.appendChild(tip);
+    }
+    for (let i = 0; i < msg.lines.length; i++) {
+      const n = msg.first + i; // 该行在文件内的 0-based 行号
+      const row = document.createElement("div");
+      row.className = "pv-row" + (n === msg.line ? " center" : "");
+      row.dataset.n = String(n);
+      const ln = document.createElement("span");
+      ln.className = "pv-ln";
+      ln.textContent = String(n + 1); // 展示行号 +1
+      const code = document.createElement("span");
+      code.className = "pv-code";
+      appendHighlighted(code, msg.lines[i], byLine.get(n) || []);
+      row.append(ln, code);
+      frag.appendChild(row);
+    }
+    previewEl.replaceChildren(frag);
+    scrollPreviewToLine(msg.line); // 匹配行居中
+  }
+
+  /* ---------- 页脚 ---------- */
+
+  // 页脚一行：模式、条数、截断提示、隐藏文件状态、错误（任一状态变化后调用）
+  function updateFooter() {
+    stMode.textContent = state.mode === "grep" ? "grep" : "files";
+    stCount.textContent = state.items.length > 0 ? state.items.length + " 条" : "";
+    // 截断提示两种来源：结果被 maxResults 截断（grep/files 通用），或
+    // find_files 达上限（filesTruncated，files 模式提示候选不全）
+    stMore.textContent = state.more
+      ? "已显示 " + state.items.length + " 条，仍有更多，请细化关键词"
+      : state.filesTruncated
+        ? "文件列表已截断"
+        : "";
+    stHidden.textContent = state.showHidden ? "含隐藏文件" : "";
+  }
+
+  // 占位文案随模式
+  function syncPlaceholder() {
+    input.placeholder = PLACEHOLDER[state.mode];
+  }
+
+  /* ---------- 出站动作 ---------- */
+
+  // 发 query（seq 单调递增）并把列表置为"搜索中…"；
+  // busy 消息与 results 同批到达（Rust 出站同批 post），转圈完全由页面本地驱动、忽略 busy。
+  function sendQuery() {
+    cancelCursor(); // 新查询即重建结果表，取消排队中的 cursor（防迟到旧 id 撞新表）
+    state.seq += 1;
+    send({ t: "query", q: input.value, seq: state.seq });
+    setListStatus("搜索中…", "busy");
+  }
+
+  // 输入框 input 事件 → query，150ms 防抖
+  const scheduleQuery = debounce(sendQuery, DEBOUNCE_MS);
+
+  // Tab / Shift+Tab：grep ⇄ files，保留输入框文本；占位与页脚同步后，
+  // 先发 mode 再用当前文本按新规则重发 query（seq 递增）
+  function switchMode() {
+    cancelCursor(); // mode 切换重建结果表，取消排队中的 cursor（防迟到旧 id）
+    state.mode = state.mode === "grep" ? "files" : "grep";
+    syncPlaceholder();
+    updateFooter();
+    send({ t: "mode", mode: state.mode });
+    sendQuery();
+  }
+
+  // Ctrl+g：翻转隐藏文件开关，发 hidden 并同步页脚（Rust 会回显同值）
+  function toggleHidden() {
+    cancelCursor(); // 重过滤会换结果表，取消排队中的 cursor（防迟到旧 id）
+    state.showHidden = !state.showHidden;
+    send({ t: "hidden", on: state.showHidden });
+    updateFooter();
+  }
+
+  // Enter：打开活动行；opened 到达后关弹窗，error 留在弹窗显示
+  function openActive() {
+    const item = state.items[state.active];
+    if (!item) return;
+    send({ t: "open", id: item.id });
+  }
+
+  // Ctrl+u / Ctrl+d：预览上 / 下滚半屏
+  function scrollPreviewHalf(dir) {
+    previewEl.scrollTop += (dir * previewEl.clientHeight) / 2;
+  }
+
+  /* ---------- 入站消息 ---------- */
+
+  // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated。可重入（弹窗已开时
+  // 再运行命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——
+  // seq 不回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
+  function onInit(msg) {
+    state.mode = msg.mode === "files" ? "files" : "grep";
+    state.showHidden = msg.showHidden === true;
+    state.filesTruncated = msg.filesTruncated === true;
+    applySplit(clamp(Number(msg.split) || 0.4, SPLIT_MIN, SPLIT_MAX));
+    cancelCursor();
+    state.items = [];
+    state.more = false;
+    state.active = -1;
+    state.previewPath = null;
+    renderList();
+    // 空态文案：grep 随后的首个 results 由用户输入触发（空查询引导语 /
+    // 无匹配）；files 的首批 results 由插件紧随 init 推来（搜索中…一闪而过）
+    setListStatus(
+      state.mode === "grep"
+        ? (input.value === "" ? "输入正则开始搜索" : "无匹配")
+        : "搜索中…",
+      ""
+    );
+    previewEl.replaceChildren();
+    setPreviewStatus("选择一条结果查看预览", false);
+    syncPlaceholder();
+    updateFooter();
+  }
+
+  // results：过期 seq 丢弃（mode / hidden 的重发紧跟新 query，其 seq 必然更新，
+  // mode 按原 seq 的重发会被随后的新 query 覆盖，无害）；
+  // 渲染列表、活动行重置为第一条并（防抖）发 cursor
+  function onResults(msg) {
+    if (msg.seq !== state.seq) return;
+    stErr.textContent = ""; // 下一条 results 到达即清除页脚错误槽位
+    state.items = Array.isArray(msg.items) ? msg.items : [];
+    state.more = msg.more === true;
+    setListStatus("", "");
+    renderList();
+    setActive(state.items.length > 0 ? 0 : -1);
+    // 空列表的空态文案：grep 空查询是引导语，其余是无匹配
+    if (state.items.length === 0) {
+      setListStatus(
+        state.mode === "grep" && input.value === "" ? "输入正则开始搜索" : "无匹配",
+        ""
+      );
+    }
+    updateFooter();
+  }
+
+  /* ---------- 主题 ---------- */
+
+  // 把宿主主题写到 <html data-theme>：无变量的颜色（活动行 / 高亮 / 行号）按主题切换。
+  // onThemeChange 的回参与 openidea.theme 同形（{ dark, vars }），防御式取值。
+  function applyTheme(t) {
+    const th = t && typeof t.dark === "boolean" ? t : openidea.theme;
+    if (th && typeof th.dark === "boolean") {
+      document.documentElement.dataset.theme = th.dark ? "dark" : "light";
+    }
+  }
+
+  /* ---------- 分隔条拖拽 ---------- */
+
+  // 应用左栏占比：flex-basis 写成 calc(r*100% - r*5px)，精确扣除分隔条自身宽度
+  function applySplit(ratio) {
+    state.splitRatio = clamp(ratio, SPLIT_MIN, SPLIT_MAX);
+    listPane.style.flexBasis =
+      "calc(" + (state.splitRatio * 100).toFixed(2) + "% - " +
+      (state.splitRatio * 5).toFixed(2) + "px)";
+  }
+
+  let drag = null; // 拖拽中的容器 rect；null = 未在拖拽
+
+  // 由鼠标 x 换算左栏占比（分隔条宽度不计入分母）
+  function ratioFromX(x, rect) {
+    const usable = rect.width - splitter.offsetWidth;
+    return (x - rect.left - splitter.offsetWidth / 2) / usable;
+  }
+
+  // 按下：捕获指针、记录容器尺寸（拖拽期间窗口不变）
+  splitter.addEventListener("pointerdown", (e) => {
+    drag = splitEl.getBoundingClientRect();
+    splitter.setPointerCapture(e.pointerId);
+    splitter.classList.add("drag");
+  });
+  // 拖拽过程只实时改宽度；pointerup 才发一次 split 消息（Rust 写 storage）
+  splitter.addEventListener("pointermove", (e) => {
+    if (drag) applySplit(ratioFromX(e.clientX, drag));
+  });
+  // 松开：发一次 split{ratio}
+  splitter.addEventListener("pointerup", () => {
+    if (!drag) return;
+    drag = null;
+    splitter.classList.remove("drag");
+    send({ t: "split", ratio: state.splitRatio });
+  });
+  // 拖拽被打断（如弹窗失焦）：收尾但不发消息
+  splitter.addEventListener("pointercancel", () => {
+    drag = null;
+    splitter.classList.remove("drag");
+  });
+
+  /* ---------- 键位（全部在输入框 keydown，处理的键 preventDefault；设计稿 §4.1） ---------- */
+
+  input.addEventListener("keydown", (e) => {
+    // 中文输入法组合期间（isComposing / keyCode 229）：上屏 Enter、选候选的
+    // ↑↓ 一律交还 IME，不得当成命令（设计稿 §4，Safari 系上屏时 isComposing
+    // 已为 false 但 keyCode 仍是 229，两个条件都要）
+    if (e.isComposing || e.keyCode === 229) return;
+    // Escape 不拦：交宿主关闭弹窗（README Dialogs：页面不 preventDefault 即宿主处理）
+    if (e.key === "Escape") return;
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;   // 无修饰键
+    const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey; // 仅 Ctrl
+    // Ctrl+字母统一小写比较（Caps Lock 下 e.key 是大写，toLowerCase 后仍生效）
+    const k = e.key.toLowerCase();
+    // Ctrl+n / Ctrl+p / Ctrl+j / Ctrl+k：活动行下 / 上（Telescope insert 默认）
+    if (ctrlOnly && (k === "n" || k === "p" || k === "j" || k === "k")) {
+      e.preventDefault();
+      moveActive(k === "n" || k === "j" ? 1 : -1);
+      return;
+    }
+    // 方向键：同上
+    if (plain && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      moveActive(e.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    // Enter（无修饰键）：打开活动行
+    if (plain && e.key === "Enter") {
+      e.preventDefault();
+      openActive();
+      return;
+    }
+    // Tab / Shift+Tab（无修饰键）：切模式（只有一个另一模式，两者同处理）
+    if (plain && e.key === "Tab") {
+      e.preventDefault();
+      switchMode();
+      return;
+    }
+    // Ctrl+u / Ctrl+d：预览上 / 下滚半屏
+    if (ctrlOnly && (k === "u" || k === "d")) {
+      e.preventDefault();
+      scrollPreviewHalf(k === "u" ? -1 : 1);
+      return;
+    }
+    // Ctrl+g：翻转隐藏文件开关
+    if (ctrlOnly && k === "g") {
+      e.preventDefault();
+      toggleHidden();
+      return;
+    }
+    // 其余按键交输入框正常输入
+  });
+
+  // 输入变化 → 防抖后发 query
+  input.addEventListener("input", scheduleQuery);
+
+  /* ---------- 入站分发与启动 ---------- */
+
+  // 插件 → 页面：文本 JSON，逐条分发（回调收文本，自行解析）
+  openidea.onMessage((text) => {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return; // 非 JSON 文本忽略
+    }
+    if (!msg || typeof msg.t !== "string") return;
+    switch (msg.t) {
+      case "init":
+        onInit(msg);
+        break;
+      case "busy":
+        break; // 与 results 同批到达，转圈由页面本地驱动，忽略
+      case "results":
+        onResults(msg);
+        break;
+      case "preview":
+        renderPreview(msg);
+        break;
+      case "previewError":
+        // 读预览失败：清空预览区并显示原因
+        state.previewPath = null;
+        previewEl.replaceChildren();
+        setPreviewStatus(msg.msg || "读取失败", true);
+        break;
+      case "error":
+        // 列表区错误（正则错误 / 宿主错误 / 打开失败），弹窗保留：
+        // 有结果行时**不藏列表**，错误放页脚红字槽位，用户仍能选别的结果；
+        // 无结果行时才在列表区红字显示
+        if (state.items.length > 0) {
+          stErr.textContent = msg.msg || "错误";
+        } else {
+          setListStatus(msg.msg || "错误", "error");
+        }
+        break;
+      case "hidden":
+        // Rust 回显开关状态
+        state.showHidden = msg.on === true;
+        updateFooter();
+        break;
+      case "opened":
+        // open 成功回执：关闭弹窗
+        openidea.dialog.close();
+        break;
+    }
+  });
+
+  /* ---------- 启动 ---------- */
+
+  applyTheme(openidea.theme);
+  openidea.onThemeChange(applyTheme);
+  // 页面就绪：插件回 init（files 模式还会直接推首批 results，seq 从 0 起）
+  send({ t: "ready" });
+})();

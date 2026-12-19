@@ -3,13 +3,39 @@
   <head>
     <meta charset="utf-8" />
     <title>Vim Picker</title>
+    <!-- 页面样式：sandbox iframe 只允许同目录相对路径文件，无外链（设计稿 §4） -->
+    <link rel="stylesheet" href="picker.css" />
   </head>
   <body>
-    <!-- 占位页：仅保证 check/build 通过；完整列表 + 预览页面见 Task 3 -->
-    <input id="query" autofocus placeholder="搜索…" />
-    <script>
-      // 页面就绪：通知插件回 init（完整协议见设计稿 §6）
-      openidea.postMessage(JSON.stringify({ t: "ready" }));
-    </script>
+    <!-- 顶部输入框：autofocus 让宿主把首个按键直达输入框（README Dialogs 的弹窗约束） -->
+    <input id="query" type="text" autofocus spellcheck="false" autocomplete="off" placeholder="输入正则开始搜索" />
+
+    <!-- 中部左右分栏：左结果列表 / 分隔条 / 右预览；初始 40% 由 init.split 覆写 -->
+    <main id="split">
+      <!-- 左栏：结果列表；空态 / 搜索中 / 错误共用一个覆盖状态层 -->
+      <section id="list-pane">
+        <div id="list" role="listbox" aria-label="搜索结果"></div>
+        <div id="list-status">输入正则开始搜索</div>
+      </section>
+      <!-- 分隔条：拖动实时改宽度，松开（pointerup）发一次 split -->
+      <div id="splitter" title="拖动调整左右分栏"></div>
+      <!-- 右栏：文件预览（等宽字体 + 行号栏）；占位 / previewError 共用状态层 -->
+      <section id="preview-pane">
+        <div id="preview" hidden></div>
+        <div id="preview-status">选择一条结果查看预览</div>
+      </section>
+    </main>
+
+    <!-- 页脚一行：当前模式 / 结果条数 / 截断提示 / 隐藏文件状态 / 错误槽位（红字） -->
+    <footer id="status">
+      <span id="st-mode">grep</span>
+      <span id="st-count"></span>
+      <span id="st-more"></span>
+      <span id="st-hidden"></span>
+      <span id="st-err"></span>
+    </footer>
+
+    <!-- 页面逻辑：DOM 渲染、按键转消息、分隔条拖拽；协议见 src/proto.rs 与设计稿 §6 -->
+    <script src="picker.js"></script>
   </body>
 </html>
