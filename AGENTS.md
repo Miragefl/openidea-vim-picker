@@ -13,6 +13,7 @@ OpenIDEA 插件：Telescope 式搜索弹窗——grep（全文正则）与 files
 - 知识库位置：`~/Obsidian/10-Projects/openidea-vim-picker/<分支尾段>/`
 - 分支映射：feature/vim-picker → vim-picker
 - 分支映射：main → vim-picker（main 即本需求；新需求从 main 开分支）
+- 分支映射：feature/telescope-port → telescope-port
 
 ## 开发约束
 
