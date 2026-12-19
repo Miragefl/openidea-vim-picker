@@ -10,6 +10,10 @@
     <!-- 顶部输入框：autofocus 让宿主把首个按键直达输入框（README Dialogs 的弹窗约束） -->
     <input id="query" type="text" autofocus spellcheck="false" autocomplete="off" placeholder="输入正则开始搜索" />
 
+    <!-- 帮助浮层（Ctrl+/ 切换）：fixed 定位盖在列表区上，键位表由 picker.js
+         按当前模式生成；hidden 属性控制显隐 -->
+    <div id="help" hidden></div>
+
     <!-- 中部左右分栏：左结果列表 / 分隔条 / 右预览；初始 40% 由 init.split 覆写 -->
     <main id="split">
       <!-- 左栏：结果列表；空态 / 搜索中 / 错误共用一个覆盖状态层 -->
@@ -26,12 +30,15 @@
       </section>
     </main>
 
-    <!-- 页脚一行：当前模式 / 结果条数 / 截断提示 / 隐藏文件状态 / 错误槽位（红字） -->
+    <!-- 页脚一行：当前模式 / 结果条数 / 截断提示 / 隐藏文件状态 / 整词 / 附注 /
+         错误槽位（红字） -->
     <footer id="status">
       <span id="st-mode">grep</span>
       <span id="st-count"></span>
       <span id="st-more"></span>
       <span id="st-hidden"></span>
+      <span id="st-ww"></span>
+      <span id="st-note"></span>
       <span id="st-err"></span>
     </footer>
 

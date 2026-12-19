@@ -18,8 +18,31 @@
   // 左栏占比范围（与 Rust SPLIT_RANGE 一致；storage 记忆由 Rust 在 split 消息里完成）
   const SPLIT_MIN = 0.2;
   const SPLIT_MAX = 0.6;
-  // 输入框占位文案随模式切换
-  const PLACEHOLDER = { grep: "输入正则开始搜索", files: "输入文件名模糊匹配" };
+  // 输入框占位文案随模式切换（六模式）
+  const PLACEHOLDER = {
+    grep: "输入正则开始搜索",
+    files: "输入文件名模糊匹配",
+    buffers: "输入文件名模糊匹配",
+    lines: "输入关键词",
+    diagnostics: "输入消息或路径过滤",
+    symbols: "输入符号名",
+  };
+  // 页脚模式标签（buffers/lines 等用中文短词，与命令名区分）
+  const MODE_LABEL = { grep: "grep", files: "files", buffers: "buffers", lines: "行", diagnostics: "诊断", symbols: "符号" };
+  // Tab / Ctrl+g 只在这两个模式生效（其余模式拦下按键但不做任何事）
+  const SPECIAL_MODES = new Set(["grep", "files"]);
+  // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示）
+  const KEYS = [
+    ["Ctrl+j / Ctrl+k、↑ / ↓", "列表移动（循环）"],
+    ["Enter", "打开"],
+    ["Esc", "关闭"],
+    ["Tab / Shift+Tab", "切 grep ⇄ files", true],
+    ["Ctrl+g", "显示 / 隐藏隐藏文件", true],
+    ["Ctrl+d / Ctrl+u / Ctrl+n / Ctrl+p / Ctrl+f / Ctrl+b", "预览滚动"],
+    ["Ctrl+↑ / Ctrl+↓", "查询历史"],
+    ["Ctrl+/", "帮助"],
+    ["单击 / 双击", "选中 / 打开"],
+  ];
   // 看门狗阈值（真机验收 §4.1.1）：在途查询超 8s 无响应视为插件实例已丢失
   //（崩溃后宿主 1s 内重启新实例、无会话，在途查询永远无回应）；每 500ms 检查一次
   const WATCHDOG_MS = 8000;
@@ -30,8 +53,14 @@
   /* ---------- 页面状态 ---------- */
 
   const state = {
-    mode: "grep",       // 当前模式："grep" | "files"
-    showHidden: false,  // 隐藏文件开关（本地镜像；Ctrl+g 翻转并发 hidden 消息）
+    mode: "grep",       // 当前模式："grep" | "files" | "buffers" | "lines" | "diagnostics" | "symbols"
+    showHidden: false,  // 隐藏文件开关（本地镜像；Ctrl+g 翻转并发 hidden 消息，仅 grep/files）
+    wholeWord: false,   // 整词匹配开关（init 推来；页脚"整词"提示）
+    history: [],        // 当前模式的查询历史（init 推来，最新在末尾）
+    histIndex: null,    // 历史翻看当前位置；null = 不在翻看（输入框是自己的草稿）
+    preCycle: null,     // 进入历史翻看前的输入框文本（Ctrl+↓ 翻回最新时恢复）
+    resumeActive: null, // resume 时待恢复的活动行下标（首个 results 消费后清）
+    note: "",           // 页脚附注（results.note，如"文件过大…"；下一条无 note 清除）
     seq: 0,             // 已发出的最大 query seq；results.seq 与之不等即过期丢弃
     items: [],          // 当前列表条目（results.items 原样）
     more: false,        // 结果被截断（页脚提示）
@@ -61,7 +90,10 @@
   const stCount = $("st-count");
   const stMore = $("st-more");
   const stHidden = $("st-hidden");
+  const stWw = $("st-ww");    // 整词标记（wholeWord 为真才显示）
+  const stNote = $("st-note"); // 页脚附注（results.note，warning 色）
   const stErr = $("st-err"); // 页脚错误槽位（红字）：有结果行时 error 不藏列表
+  const helpEl = $("help");  // 帮助浮层（Ctrl+/ 切换，hidden 属性控制）
 
   /* ---------- 小工具 ---------- */
 
@@ -144,27 +176,53 @@
     listEl.replaceChildren(frag);
   }
 
-  // 一条结果行：grep = 文本（hl）左 + "路径:行号" 右；files = 仅路径（hl 作用于路径）
+  // 一条结果行，按模式分两种形态：
+  // - text == null（files / buffers）：路径即内容（hl 作用于路径），末尾附加
+  //   flag（buffers 的 ● / 当前，非空才加）
+  // - text != null（grep / lines / diagnostics / symbols）：[flag 带 tone class]
+  //   + 匹配行文本（hl）+ kind 灰字（symbols，有则加）+ 右侧 loc
+  //   ——loc 在 lines 模式只显示行号，其余为"路径:行号"（设计稿 §5）
   function renderRow(item) {
     const row = document.createElement("div");
     row.className = "row" + (item.text == null ? " file" : "");
     row.dataset.id = item.id;
     if (item.text == null) {
-      // files 模式：路径即内容，正常前景色
+      // files / buffers 模式：路径即内容，正常前景色
       const loc = document.createElement("span");
       loc.className = "loc";
       appendHighlighted(loc, item.path, item.hl);
       row.appendChild(loc);
+      if (item.flag) {
+        const flag = document.createElement("span");
+        flag.className = "flag";
+        flag.textContent = item.flag;
+        row.appendChild(flag);
+      }
     } else {
-      // grep 模式：匹配行文本占主位
+      // 诊断 / 其余带文本模式：前缀符号按 severity 着色（tone 缺省不加 tone class）
+      if (item.flag) {
+        const flag = document.createElement("span");
+        flag.className = "flag" + (item.tone ? " tone-" + item.tone : "");
+        flag.textContent = item.flag;
+        row.appendChild(flag);
+      }
+      // 匹配行文本占主位
       const txt = document.createElement("span");
       txt.className = "txt";
       appendHighlighted(txt, item.text, item.hl);
+      row.appendChild(txt);
+      // symbols 的类别名（class / method…），灰字弱化
+      if (item.kind) {
+        const kind = document.createElement("span");
+        kind.className = "kind";
+        kind.textContent = item.kind;
+        row.appendChild(kind);
+      }
       const loc = document.createElement("span");
       loc.className = "loc";
-      // 行号展示 +1（协议 0-based）
-      loc.textContent = item.path + ":" + (item.line + 1);
-      row.append(txt, loc);
+      // 行号展示 +1（协议 0-based）；lines 模式只显示行号
+      loc.textContent = state.mode === "lines" ? String(item.line + 1) : item.path + ":" + (item.line + 1);
+      row.appendChild(loc);
     }
     return row;
   }
@@ -205,12 +263,15 @@
     }
   }
 
-  // 活动行上 / 下移一格（首尾不循环，越界停住）
+  // 活动行上 / 下移一格（循环：末行 Ctrl+j 回首行、首行 Ctrl+k 到末行，Telescope 习惯）
   function moveActive(delta) {
-    if (state.items.length === 0) return;
-    const index = state.active + delta;
-    if (index < 0 || index >= state.items.length) return;
-    setActive(index);
+    const len = state.items.length;
+    if (len === 0) return;
+    if (state.active === -1) {
+      setActive(0);
+      return;
+    }
+    setActive((state.active + delta + len) % len);
   }
 
   /* ---------- 预览渲染 ---------- */
@@ -275,9 +336,16 @@
 
   /* ---------- 页脚 ---------- */
 
-  // 页脚一行：模式、条数、截断提示、隐藏文件状态、错误（任一状态变化后调用）
+  // 空列表文案（onInit 空态与 results 空列表共用）：有输入却无匹配 → 无匹配；
+  // 无输入 → 模式引导语（diagnostics 无输入即"没有问题"，显示"无诊断"）
+  function emptyListText() {
+    if (input.value !== "") return "无匹配";
+    return state.mode === "diagnostics" ? "无诊断" : PLACEHOLDER[state.mode];
+  }
+
+  // 页脚一行：模式、条数、截断提示、隐藏文件状态、整词、附注、错误（任一状态变化后调用）
   function updateFooter() {
-    stMode.textContent = state.mode === "grep" ? "grep" : "files";
+    stMode.textContent = MODE_LABEL[state.mode] || state.mode;
     stCount.textContent = state.items.length > 0 ? state.items.length + " 条" : "";
     // 截断提示两种来源：结果被 maxResults 截断（grep/files 通用），或
     // find_files 达上限（filesTruncated，files 模式提示候选不全）
@@ -287,6 +355,8 @@
         ? "文件列表已截断"
         : "";
     stHidden.textContent = state.showHidden ? "含隐藏文件" : "";
+    stWw.textContent = state.wholeWord ? "整词" : "";
+    stNote.textContent = state.note;
   }
 
   // 占位文案随模式
@@ -353,9 +423,10 @@
     if (pending !== state.lastSent) dispatchQuery(pending);
   }
 
-  // Tab / Shift+Tab：grep ⇄ files，保留输入框文本；占位与页脚同步后发 mode，
-  // 再按新规则处理当前文本。mode 消息本身不置在途；若已有查询在途，本轮文本
-  // 记为 pending，由 Rust 对 mode 重算的 results（seq 匹配）清位后立即补发。
+  // Tab / Shift+Tab：grep ⇄ files（键位层保证只有这两个模式会调用本函数），
+  // 保留输入框文本；占位与页脚同步后发 mode，再按新规则处理当前文本。mode
+  // 消息本身不置在途；若已有查询在途，本轮文本记为 pending，由 Rust 对 mode
+  // 重算的 results（seq 匹配）清位后立即补发。
   function switchMode() {
     cancelCursor(); // mode 切换重建结果表，取消排队中的 cursor（防迟到旧 id）
     state.mode = state.mode === "grep" ? "files" : "grep";
@@ -384,10 +455,86 @@
     send({ t: "open", id: item.id });
   }
 
-  // Ctrl+u / Ctrl+d / Ctrl+n / Ctrl+p：预览半屏滚动（u / p 向上、d / n 向下；
-  // fzf-lua preview-down/up 习惯，设计稿 §4.1）
+  // Ctrl+u / Ctrl+d / Ctrl+n / Ctrl+p / Ctrl+f / Ctrl+b：预览半屏滚动
+  //（u / p / b 向上、d / n / f 向下；fzf-lua preview-down/up 习惯，设计稿 §4.1）
   function scrollPreviewHalf(dir) {
     previewEl.scrollTop += (dir * previewEl.clientHeight) / 2;
+  }
+
+  // 光标移到输入框末尾（历史条目替换文本后光标落在行首，补到末尾便于继续编辑）；
+  // 程序赋值不触发 input 事件，这里只动光标也不会触发
+  function moveCursorToEnd() {
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+  }
+
+  // Ctrl+↑：历史翻看上一条（页面本地，选条后走正常防抖 query）。首次进入时
+  // 记住当前草稿（preCycle），翻到顶停在最旧一条
+  function historyUp() {
+    if (state.history.length === 0) return;
+    if (state.histIndex === null) {
+      state.preCycle = input.value;
+      state.histIndex = state.history.length - 1; // 最新在末尾，从最新开始翻
+    } else if (state.histIndex > 0) {
+      state.histIndex -= 1;
+    }
+    input.value = state.history[state.histIndex];
+    moveCursorToEnd();
+    scheduleQuery();
+  }
+
+  // Ctrl+↓：历史翻看下一条；翻过最新一条后恢复进入翻看前的草稿
+  function historyDown() {
+    if (state.histIndex === null) return;
+    if (state.histIndex < state.history.length - 1) {
+      state.histIndex += 1;
+      input.value = state.history[state.histIndex];
+    } else {
+      // 已到最新：退出翻看态，恢复草稿
+      state.histIndex = null;
+      input.value = state.preCycle;
+    }
+    moveCursorToEnd();
+    scheduleQuery();
+  }
+
+  /* ---------- 帮助浮层 ---------- */
+
+  // 打开时按列表区实际矩形定位（fixed 定位以视口为基准，与 rect 同坐标系）；
+  // 只盖列表区，预览仍可见；窗口尺寸变化不跟随，重开即重定位
+  function showHelp() {
+    const r = listPane.getBoundingClientRect();
+    helpEl.style.left = r.left + "px";
+    helpEl.style.top = r.top + "px";
+    helpEl.style.width = r.width + "px";
+    helpEl.style.height = r.height + "px";
+    helpEl.hidden = false;
+  }
+
+  // 重建键位表：按当前模式过滤（第三项为 true 的行仅 grep/files），全程
+  // textContent 渲染（帮助文案是常量，但规则不破——不用 innerHTML）
+  function renderHelp() {
+    const special = SPECIAL_MODES.has(state.mode);
+    const dl = document.createElement("dl");
+    for (const [keys, desc, specialOnly] of KEYS) {
+      if (specialOnly && !special) continue;
+      const dt = document.createElement("dt");
+      dt.textContent = keys;
+      const dd = document.createElement("dd");
+      dd.textContent = desc;
+      dl.append(dt, dd);
+    }
+    helpEl.replaceChildren(dl);
+  }
+
+  // Ctrl+/：帮助浮层开关（打开浮层时列表仍可见；Esc 交宿主关弹窗）
+  function toggleHelp() {
+    if (helpEl.hidden) {
+      renderHelp();
+      showHelp();
+    } else {
+      helpEl.hidden = true;
+    }
   }
 
   /* ---------- 入站消息 ---------- */
@@ -410,13 +557,21 @@
     });
   }
 
-  // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated。可重入（弹窗已开时
-  // 再运行命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——
-  // seq 不回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
+  // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated / 预填 q / 整词 /
+  // 历史，并按 resume 与否决定是否重发当前查询。可重入（弹窗已开时再运行
+  // 命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——seq 不
+  // 回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
   function onInit(msg) {
-    state.mode = msg.mode === "files" ? "files" : "grep";
+    // 模式白名单：六模式之外的一律按 grep（防脏数据走丢 placeholder 等映射）
+    state.mode = Object.prototype.hasOwnProperty.call(MODE_LABEL, msg.mode) ? msg.mode : "grep";
     state.showHidden = msg.showHidden === true;
     state.filesTruncated = msg.filesTruncated === true;
+    state.wholeWord = msg.wholeWord === true;
+    state.history = Array.isArray(msg.history) ? msg.history : [];
+    state.histIndex = null; // 历史翻看复位：当前输入是新会话的草稿
+    state.preCycle = null;
+    // 预填查询（编辑器光标词 / resume 的上次查询）：非空字符串才填，否则清空
+    input.value = typeof msg.q === "string" && msg.q !== "" ? msg.q : "";
     applySplit(clamp(Number(msg.split) || 0.4, SPLIT_MIN, SPLIT_MAX));
     cancelCursor();
     // 重置查询门控（设计稿 §8：init 可在任意时刻到达）：在途查询属于被丢弃的
@@ -428,47 +583,57 @@
     state.items = [];
     state.more = false;
     state.active = -1;
+    state.note = "";
     state.previewPath = null;
     renderList();
-    // 空态文案：grep 随后的首个 results 由用户输入触发（空查询引导语 /
-    // 无匹配）；files 的首批 results 由插件紧随 init 推来。「搜索中…」只在
-    // inFlight 期间显示（设计稿 §4.3），此处一律用引导语
-    setListStatus(
-      state.mode === "grep"
-        ? (input.value === "" ? PLACEHOLDER.grep : "无匹配")
-        : PLACEHOLDER.files,
-      ""
-    );
+    // 空态文案：有输入显示无匹配（结果紧随其后到），无输入显示模式引导语；
+    // 「搜索中…」只在 inFlight 期间显示（设计稿 §4.3），此处一律用引导语
+    setListStatus(emptyListText(), "");
     previewEl.replaceChildren();
     setPreviewStatus("选择一条结果查看预览", false);
     syncPlaceholder();
     updateFooter();
-    // 重连 / 重入收尾（§4.1.1）：输入框文本保留，非空则重发当前查询完成自愈
-    //（grep 空查询经 dispatchQuery 走本地清空，不发宿主）；随后发诊断快照
-    dispatchQuery(input.value);
+    if (msg.resume === true) {
+      // resume：Rust 紧接着推一条与关闭前相同的 results（seq 是会话旧值），
+      // 页面不重发查询——活动行恢复交给那条 results（见 onResults 的放行逻辑）
+      state.resumeActive = Number.isInteger(msg.active) ? msg.active : 0;
+    } else {
+      state.resumeActive = null;
+      // 重连 / 重入收尾（§4.1.1）：非 resume 才重发当前查询完成自愈（grep 空
+      // 查询经 dispatchQuery 走本地清空，不发宿主）
+      dispatchQuery(input.value);
+    }
+    // 随后发诊断快照（立即一次 + 1.5s 后一次，§4.1.1）
     sendDiag();
     setTimeout(sendDiag, DIAG_REPEAT_MS);
   }
 
   // results：过期 seq 丢弃（mode / hidden 的重发紧跟新 query，其 seq 必然更新，
-  // mode 按原 seq 的重发会被随后的新 query 覆盖，无害）；
-  // 渲染列表、活动行重置为第一条并（防抖）发 cursor
+  // mode 按原 seq 的重发会被随后的新 query 覆盖，无害）；渲染列表、活动行取
+  // resume 待恢复下标（仅首条）或第一条，并（防抖）发 cursor
   function onResults(msg) {
-    if (msg.seq !== state.seq) return;
+    // resume 重放放行：Rust 重放的 results 带会话旧 seq，而 resume 主路径是
+    // 全新弹窗页（本地 seq=0，弹窗复用时也可能更大），等值门控必然拦下；用
+    // resumeActive 非空识别"resume init 之后紧随的那条重放"放行这一次，并把
+    // 页面 seq 基准对齐到会话当前值——此后页面 query 的 seq 单调大于会话已
+    // 接受值（Rust 只接受 seq >= session.seq），后续查询才能被正常响应
+    const replay = state.resumeActive !== null;
+    if (!replay && msg.seq !== state.seq) return;
+    if (replay) state.seq = msg.seq;
     state.inFlight = false; // seq 匹配：本次查询响应到达，收在途位（设计稿 §4.3）
     state.inFlightSince = null;
     stErr.textContent = ""; // 下一条 results 到达即清除页脚错误槽位
     state.items = Array.isArray(msg.items) ? msg.items : [];
     state.more = msg.more === true;
+    state.note = typeof msg.note === "string" ? msg.note : "";
     setListStatus("", "");
     renderList();
-    setActive(state.items.length > 0 ? 0 : -1);
-    // 空列表的空态文案：grep 空查询是引导语，其余是无匹配
+    // resume：恢复关闭前的活动行（越界时 setActive 自身兜底不选行）
+    setActive(state.resumeActive ?? (state.items.length > 0 ? 0 : -1));
+    state.resumeActive = null; // 只对 resume 后的首条 results 生效
+    // 空列表的空态文案：无输入是模式引导语（diagnostics 为"无诊断"），有输入无结果是无匹配
     if (state.items.length === 0) {
-      setListStatus(
-        state.mode === "grep" && input.value === "" ? PLACEHOLDER.grep : "无匹配",
-        ""
-      );
+      setListStatus(emptyListText(), "");
     }
     updateFooter();
     flushPending(); // 渲染完旧响应后再补发积压文本，转圈由新查询重新点亮
@@ -571,10 +736,11 @@
       openActive();
       return;
     }
-    // Tab / Shift+Tab（无修饰键）：切模式（只有一个另一模式，两者同处理）
+    // Tab / Shift+Tab（无修饰键）：切模式——只在 grep / files 生效；其他模式
+    // 拦下（不让宿主当 Tab 转发 / 不动焦点）但不做任何事
     if (plain && e.key === "Tab") {
       e.preventDefault();
-      switchMode();
+      if (SPECIAL_MODES.has(state.mode)) switchMode();
       return;
     }
     // Ctrl+u / Ctrl+d：预览上 / 下滚半屏
@@ -583,10 +749,29 @@
       scrollPreviewHalf(k === "u" ? -1 : 1);
       return;
     }
-    // Ctrl+g：翻转隐藏文件开关
+    // Ctrl+f / Ctrl+b：预览下 / 上滚半屏（与 Ctrl+d / Ctrl+u 同量，设计稿 §5）
+    if (ctrlOnly && (k === "f" || k === "b")) {
+      e.preventDefault();
+      scrollPreviewHalf(k === "f" ? 1 : -1);
+      return;
+    }
+    // Ctrl+g：翻转隐藏文件开关——只在 grep / files 生效，其他模式只拦不放行
     if (ctrlOnly && k === "g") {
       e.preventDefault();
-      toggleHidden();
+      if (SPECIAL_MODES.has(state.mode)) toggleHidden();
+      return;
+    }
+    // Ctrl+↑ / Ctrl+↓：查询历史翻看（页面本地，选条后走防抖 query）
+    if (ctrlOnly && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      if (e.key === "ArrowUp") historyUp();
+      else historyDown();
+      return;
+    }
+    // Ctrl+/：帮助浮层开关
+    if (ctrlOnly && k === "/") {
+      e.preventDefault();
+      toggleHelp();
       return;
     }
     // 其余按键交输入框正常输入
@@ -598,8 +783,33 @@
   listPane.addEventListener("mousedown", (e) => e.preventDefault());
   previewPane.addEventListener("mousedown", (e) => e.preventDefault());
 
-  // 输入变化 → 防抖后发 query
-  input.addEventListener("input", scheduleQuery);
+  // 事件目标 → 列表行下标（click / dblclick 共用）：向上找 .row，再按子元素
+  // 下标定位；点在列表空白处返回 -1
+  function rowIndexFromEvent(e) {
+    const row = e.target.closest(".row");
+    if (!row) return -1;
+    return Array.prototype.indexOf.call(listEl.children, row);
+  }
+  // 单击选中：委托在 #list 上，setActive 顺带（防抖）发 cursor
+  listEl.addEventListener("click", (e) => {
+    const index = rowIndexFromEvent(e);
+    if (index >= 0) setActive(index);
+  });
+  // 双击打开：先选中再走与 Enter 相同的 openActive
+  listEl.addEventListener("dblclick", (e) => {
+    const index = rowIndexFromEvent(e);
+    if (index >= 0) {
+      setActive(index);
+      openActive();
+    }
+  });
+
+  // 输入变化 → 用户手动编辑即退出历史翻看态（下次 Ctrl+↑ 从最新一条开始），
+  // 再防抖发 query；程序赋值 input.value 不触发 input 事件，无需额外标志
+  input.addEventListener("input", () => {
+    state.histIndex = null;
+    scheduleQuery();
+  });
 
   /* ---------- 入站分发与启动 ---------- */
 

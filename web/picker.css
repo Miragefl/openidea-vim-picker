@@ -162,6 +162,24 @@ body {
   .hl { background: color-mix(in srgb, var(--openidea-accent) 28%, transparent); }
 }
 
+/* ---- 结果行附加标记与类别 ---- */
+/* 附加标记：buffers 的 ● / 当前，diagnostics 的 ✖ / ⚠ / ℹ / ⚑（弱化色兜底） */
+.row .flag {
+  flex: none;
+  color: var(--openidea-fg-muted, inherit);
+}
+/* diagnostics 按 severity 着色（tone 由 Rust 随行下发） */
+.row .flag.tone-error { color: var(--openidea-danger, #e5534b); }
+.row .flag.tone-warning { color: var(--openidea-warning, #c98a1b); }
+.row .flag.tone-info,
+.row .flag.tone-hint { color: var(--openidea-fg-muted, inherit); }
+/* symbols 的类别名（class / method…）：灰字，em 相对字号 */
+.row .kind {
+  flex: none;
+  color: var(--openidea-fg-muted, inherit);
+  font-size: 0.92em;
+}
+
 /* ---- 状态层：列表空态 / 搜索中 / 错误，预览占位 / 错误（绝对定位覆盖各自面板） ---- */
 #list-status,
 #preview-status {
@@ -245,7 +263,39 @@ body {
   padding-right: 12px;
 }
 
-/* ---- 页脚：模式 / 条数 / 截断提示 / 隐藏文件状态 / 错误槽位 ---- */
+/* ---- 帮助浮层（Ctrl+/）：盖在列表区上，键位左 / 说明右两列；打开时列表
+   仍从半透明底色下透出。颜色一律取 IDE 变量，缺失时回退显式值 ---- */
+#help {
+  position: fixed;
+  z-index: 10;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 10px 14px;
+  background: var(--openidea-bg, Canvas);
+  border: 1px solid var(--openidea-border, rgba(128, 128, 128, 0.4));
+  border-radius: var(--openidea-radius-control, 6px);
+  font-size: var(--openidea-font-size, 13px);
+  line-height: 1.8;
+}
+/* 支持 color-mix 时底色改 92% 透明度混色，浮层下的列表隐约可见（设计稿 §5） */
+@supports (color: color-mix(in srgb, red, blue)) {
+  #help { background: color-mix(in srgb, var(--openidea-bg, Canvas) 92%, transparent); }
+}
+#help dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 16px;
+  align-items: baseline;
+}
+/* 键位列等宽字体；最长一串（Ctrl+d/u/n/p/f/b）限宽换行，不把说明列挤出浮层 */
+#help dt {
+  font-family: var(--openidea-font-mono, ui-monospace, Menlo, monospace);
+  max-width: 15em;
+}
+#help dd { margin: 0; min-width: 0; }
+
+/* ---- 页脚：模式 / 条数 / 截断提示 / 隐藏文件状态 / 整词 / 附注 / 错误槽位 ---- */
 #status {
   flex: none;
   display: flex;
@@ -259,5 +309,9 @@ body {
 }
 #st-mode { color: var(--openidea-fg-muted, inherit); }
 #st-more { color: var(--openidea-warning, #c98a1b); }
+/* 整词匹配标记（wholeWord 为真才显示） */
+#st-ww { color: var(--openidea-fg-muted, inherit); }
+/* results 附注（如"文件过大，仅搜索前 50000 行"） */
+#st-note { color: var(--openidea-warning, #c98a1b); }
 /* 错误槽位红字：有结果行时错误不藏列表，改放这里（下一条 results 清除） */
 #st-err { color: var(--openidea-danger, #e5534b); }
