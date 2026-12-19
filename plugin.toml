@@ -1,6 +1,6 @@
 id = "viscum.picker"
 name = "Vim Picker"
-version = "0.1.0"
+version = "0.2.0"
 description = "Telescope-style search popup: regex grep and fuzzy file finder with a preview pane, opened from Vim leader mappings."
 authors = ["Miragefl"]
 license = "MIT"
@@ -20,10 +20,14 @@ wasm = "dist/plugin.wasm"
 # settings.get 是 README 的 API 点名，不是清单 capability id，声明会被 check 拒绝）。
 [capabilities]
 required = ["project.read", "storage"]
+# editor.read 可选：撤权时 grep-word / lines 降级为提示、buffers 报授权指引，
+# grep / files / diagnostics-file（只取编辑器 path）不受影响
+optional = ["editor.read"]
 
 [capabilities.reasons]
 "project.read" = "全文搜索、文件列表、读取文件做预览，以及按 Enter 时打开选中的文件与行。"
-"storage" = "记忆弹窗左右分栏比例（splitRatio）。"
+"storage" = "记忆弹窗左右分栏比例（splitRatio）与各模式的查询历史。"
+"editor.read" = "读取当前编辑器的选区与文本（搜光标词、当前文件行）、列出已打开编辑器，以及用未保存内容做预览。"
 
 [[contributes.commands]]
 id = "grep"
@@ -33,6 +37,41 @@ category = "Vim Picker"
 [[contributes.commands]]
 id = "files"
 title = "Vim Picker: Files"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "grep-word"
+title = "Vim Picker: Grep Word"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "buffers"
+title = "Vim Picker: Buffers"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "lines"
+title = "Vim Picker: Buffer Lines"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "diagnostics"
+title = "Vim Picker: Diagnostics"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "diagnostics-file"
+title = "Vim Picker: Buffer Diagnostics"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "symbols"
+title = "Vim Picker: Symbols"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "resume"
+title = "Vim Picker: Resume"
 category = "Vim Picker"
 
 [[contributes.dialogs]]

@@ -133,6 +133,26 @@ impl Default for SessionExtra {
     }
 }
 
+/// cursor 取文本的三种来源统一视图：借用会话内缓存（快照 / live_lines，
+/// 不拷贝）或 owned（磁盘回落，preview_cache 只存全文、行拆分现算）。
+enum CursorText<'a> {
+    /// 借用：text 与 lines 都在会话缓存里，开窗期间直接引用。
+    Borrowed { text: &'a str, lines: &'a [String] },
+    /// owned：本次新取的内容（document 已同步写入 live_lines 后借回；
+    /// 磁盘回落为纯 owned）。
+    Owned { text: String, lines: Vec<String> },
+}
+
+impl CursorText<'_> {
+    /// 取 (全文, 已拆行) 视图，供 [`window`] 开窗与大文件判定。
+    fn parts(&self) -> (&str, &[String]) {
+        match self {
+            CursorText::Borrowed { text, lines } => (text, lines),
+            CursorText::Owned { text, lines } => (text.as_str(), lines),
+        }
+    }
+}
+
 /// 一次弹窗会话的全部状态；弹窗 `closed` 时整体丢弃。
 pub struct Session {
     /// 当前模式（Tab 可切换）。
@@ -187,11 +207,19 @@ pub struct Session {
     pub active_id: Option<String>,
     /// true：本次 init 是 resume（恢复上次的查询与活动行；骨架期恒 false）。
     pub resuming: bool,
-    /// 实时预览缓存：绝对路径 → (document 版本, 已拆行)。document 来源的预览
-    /// 同路径直接复用（不调宿主）；版本号记录打开时的文档版本，供后续文档
-    /// 变更事件比对失效。条数超过 [`LIVE_LINES_CAP`] 时整体清空再插。
-    pub live_lines: HashMap<String, (u64, Vec<String>)>,
+    /// 实时预览缓存：绝对路径 → (document 版本, 全文原文, 已拆行)。document
+    /// 来源的预览同路径直接复用（不调宿主）；原文一并缓存供开窗的 `&str`
+    /// 直接借用（不重拼）；版本号记录打开时的文档版本，供后续文档变更事件
+    /// 比对失效。条数超过 [`LIVE_LINES_CAP`] 时整体清空再插。
+    pub live_lines: HashMap<String, (u64, String, Vec<String>)>,
+    /// 焦点编辑器全文的已拆行缓存（Lines 模式预览用）：首次经
+    /// [`Session::snapshot_lines`] 拆行后缓存，后续查询直接复用（大文件只拆一次）。
+    snap_lines: Option<Vec<String>>,
 }
+
+/// compute_lines 借用块的预收集行：(候选下标（=0-based 行号）, hl 区间, 行文本)。
+/// 行文本在拆行缓存的借用块内拷出（Item 需要 owned）。
+type LineRows = Vec<(usize, Vec<(u32, u32)>, String)>;
 
 impl Session {
     /// 建会话（`run_command` 时）。
@@ -237,6 +265,7 @@ impl Session {
             active_id: None,
             resuming: false,
             live_lines: HashMap::new(),
+            snap_lines: None,
         }
     }
 
@@ -390,6 +419,9 @@ impl Session {
                     .map(|(_, _, s)| s);
                 if let (Some(search), Some(regex)) = (cached, self.regex.clone()) {
                     let (items, more) = self.grep_items(&search, &regex);
+                    // 与各 compute_* 一致：发 Results 前记录（否则 hidden 切换
+                    // 后 resume 会重放过滤前的旧结果）
+                    self.last_results = Some((items.clone(), more, None));
                     out.push(Outbound::Results { seq: self.seq, mode: Mode::Grep, items, more, note: None });
                 }
             }
@@ -418,22 +450,23 @@ impl Session {
         let (path, line) = (path.clone(), line);
         // 记录活动行：无论预览成功与否，页面光标确实停在这一行
         self.active_id = Some(id.to_string());
-        // 取 (全文, 已拆行)。Lines 模式不触宿主；其余模式 document 优先（实时
-        // 内容，含未保存修改），未命中回落磁盘读取
-        let (text, lines) = if self.mode == Mode::Lines {
-            // 无快照时结果表为空，cursor 不可达；防御性静默
+        // 取 (全文, 已拆行)。Lines 模式不触宿主（借用快照与拆行缓存）；同路径
+        // live_lines 命中直接借用缓存行（不调宿主不重拆）；其余模式 document
+        // 优先（实时内容，含未保存修改），未命中回落磁盘读取
+        let source = if self.mode == Mode::Lines {
+            // 先填充拆行缓存（可变借用随调用结束），随后按字段分别不可变借用
+            // ——两个借用 disjoint，可与开窗共用
+            self.fill_snapshot_lines();
             let Some(snap) = self.editor.as_ref() else {
+                // 无快照时结果表为空，cursor 不可达；防御性静默
                 return Vec::new();
             };
-            let text = snap.text.clone();
-            let lines = split_lines(&text);
-            (text, lines)
-        } else if let Some((_, lines)) = self.live_lines.get(&path).cloned() {
-            // 同路径已缓存（document 版本化内容）：直接复用，不调宿主。
-            // window 的大文件判定用重建文本的近似字节长度（差 \r 与结尾换行，
-            // 对 200 KB 量级判定无影响）
-            let text = lines.join("\n");
-            (text, lines)
+            let Some(lines) = self.snap_lines.as_deref() else {
+                return Vec::new();
+            };
+            CursorText::Borrowed { text: snap.text.as_str(), lines }
+        } else if let Some((_, text, lines)) = self.live_lines.get(&path) {
+            CursorText::Borrowed { text, lines }
         } else {
             let rel = rel_to_root(&path, &self.root).unwrap_or(&path).to_string();
             match bridge.document(&rel) {
@@ -447,11 +480,14 @@ impl Session {
                     if self.live_lines.len() >= LIVE_LINES_CAP {
                         self.live_lines.clear();
                     }
-                    self.live_lines.insert(path.clone(), (doc.version, lines.clone()));
-                    (doc.text, lines)
+                    // 原文一并入缓存：开窗的 &str 直接借用缓存值（不重拼不重复持有）
+                    self.live_lines.insert(path.clone(), (doc.version, doc.text.clone(), lines));
+                    let (_, text, lines) = self.live_lines.get(&path).unwrap();
+                    CursorText::Borrowed { text, lines }
                 }
                 Err(_) => {
-                    // 回落磁盘路径：mtime 失效缓存，stat 失败按 None 处理
+                    // 回落磁盘路径：mtime 失效缓存，stat 失败按 None 处理。
+                    // preview_cache 只存全文，行拆分现算 → 产出 owned
                     let mtime = bridge.stat(&path).ok().and_then(|s| s.modified);
                     let text = match self.preview_cache.get(&path, mtime) {
                         Some(text) => text.to_string(),
@@ -473,14 +509,15 @@ impl Session {
                         return vec![Outbound::PreviewError { id: id.to_string(), msg: "二进制文件".into() }];
                     }
                     let lines = split_lines(&text);
-                    (text, lines)
+                    CursorText::Owned { text, lines }
                 }
             }
         };
+        let (text, lines) = source.parts();
         // 居中：files / buffers 固定看文件头；其余（grep / lines / diagnostics /
         // symbols）居中到匹配行
         let center = if matches!(self.mode, Mode::Files | Mode::Buffers) { 0 } else { line };
-        let win = window(&text, &lines, center);
+        let win = window(text, lines, center);
         // 高亮：grep 用同一份本地正则对窗口内行算 hl；lines 只标活动行（用
         // results 里该 item 的 hl 区间）；其余模式无高亮
         let hl = match self.mode {
@@ -766,33 +803,48 @@ impl Session {
         vec![Outbound::Results { seq: self.seq, mode: Mode::Buffers, items, more, note: None }]
     }
 
-    /// lines 主流程：数据源为编辑器快照全文拆行，候选下标即 0-based 行号，
-    /// 不调宿主。无快照报错并清表；空查询回空 results（页面显示引导语）；
-    /// 有查询 `rank_lines` 打分，col 取首个命中区间起点，超 50000 行带 note。
+    /// lines 主流程：数据源为编辑器快照全文拆行（首次拆行入缓存，后续查询
+    /// 复用），候选下标即 0-based 行号，不调宿主。无快照报错并清表；空查询
+    /// 回空 results（页面显示引导语）；有查询 `rank_lines` 打分，col 取首个
+    /// 命中区间起点，超 50000 行带 note。
     fn compute_lines(&mut self) -> Vec<Outbound> {
-        let Some(snap) = self.editor.as_ref() else {
+        // 快照小字段先拷出（行缓存经 snapshot_lines 借用，借用块内不能动 self）
+        let (abs, rel) = match self.editor.as_ref() {
+            Some(snap) => (snap.path.clone(), snap.rel.clone()),
             // 无焦点编辑器快照：报错并清空结果表（迟到 cursor 不得用旧表出预览）
-            self.table.clear();
-            return vec![Outbound::Error { msg: "需要先聚焦一个编辑器".into() }];
+            None => {
+                self.table.clear();
+                return vec![Outbound::Error { msg: "需要先聚焦一个编辑器".into() }];
+            }
         };
-        // 快照字段先拷出（后续要改 table / last_results）
-        let text = snap.text.clone();
-        let abs = snap.path.clone();
-        let rel = snap.rel.clone();
         if self.q.is_empty() {
             // 空查询：清表回空 results
             self.table.clear();
             self.last_results = Some((Vec::new(), false, None));
             return vec![Outbound::Results { seq: self.seq, mode: Mode::Lines, items: Vec::new(), more: false, note: None }];
         }
-        let lines = split_lines(&text);
-        let (ranked, truncated) = search::rank_lines(&lines, &self.q, self.settings.max_results as usize);
-        let more = ranked.more;
-        // 截断提示文案与 search::RANK_LINES_CAP 同源
-        let note = truncated.then(|| format!("文件过大，仅搜索前 {} 行", search::RANK_LINES_CAP));
+        // 借用块：rank 在行缓存引用上算，命中行文本拷出（Item 需要 owned）；
+        // q / limit 先拷出——闭包捕获 lines（源自 &mut self loan），块内不能再借 self
+        let q = self.q.clone();
+        let limit = self.settings.max_results as usize;
+        let (rows, more, note) = match self.snapshot_lines() {
+            Some(lines) => {
+                let (ranked, truncated) = search::rank_lines(lines, &q, limit);
+                // 截断提示文案与 search::RANK_LINES_CAP 同源
+                let note = truncated.then(|| format!("文件过大，仅搜索前 {} 行", search::RANK_LINES_CAP));
+                let rows: LineRows =
+                    ranked.hits.into_iter().map(|(idx, hl)| (idx, hl, lines[idx].clone())).collect();
+                (rows, ranked.more, note)
+            }
+            // 上方已确认有快照：snapshot_lines 只会因无快照为 None，防御性报错
+            None => {
+                self.table.clear();
+                return vec![Outbound::Error { msg: "需要先聚焦一个编辑器".into() }];
+            }
+        };
         self.table.clear();
         let mut items = Vec::new();
-        for (idx, hl) in ranked.hits {
+        for (idx, hl, line_text) in rows {
             let line = idx as u32;
             // col = 首个命中区间的起点（打开时定位到第一处命中）
             let col = hl.first().map_or(0, |(s, _)| *s);
@@ -802,7 +854,7 @@ impl Session {
                 id,
                 path: rel.clone(),
                 line: Some(line),
-                text: Some(lines[idx].clone()),
+                text: Some(line_text),
                 hl,
                 col: Some(col),
                 kind: None,
@@ -967,10 +1019,33 @@ impl Session {
         }
     }
 
+    /// 确保快照拆行缓存已填充（首次调用时对快照全文拆行；无快照不填）。
+    /// 独立于 [`Self::snapshot_lines`]：on_cursor 需要同时借用快照原文与
+    /// 行缓存，先调这里填充（可变借用即结束），再按字段分别不可变借用。
+    fn fill_snapshot_lines(&mut self) {
+        if self.snap_lines.is_none()
+            && let Some(snap) = self.editor.as_ref()
+        {
+            self.snap_lines = Some(split_lines(&snap.text));
+        }
+    }
+
+    /// 快照全文的已拆行（首次调用填充，之后直接返回缓存引用；`None`：会话
+    /// 无焦点编辑器快照）。compute_lines 用：借用在调用返回后持续，故行文本
+    /// 必须在借用块内拷出（Item 需要 owned）。
+    fn snapshot_lines(&mut self) -> Option<&Vec<String>> {
+        self.fill_snapshot_lines();
+        self.snap_lines.as_ref()
+    }
+
     /// 标记本次 init 为 resume：`initial_messages` 将恢复上次的查询、结果与
-    /// 活动行（lib.rs 的 resume 命令在恢复会话后调用）。
+    /// 活动行（lib.rs 的 resume 命令在恢复会话后调用）。同时失效实时预览与
+    /// 磁盘预览缓存——关闭到恢复之间文件可能被改，恢复后的 cursor 重新取
+    /// 实时内容。
     pub fn set_resuming(&mut self) {
         self.resuming = true;
+        self.live_lines.clear();
+        self.preview_cache = PreviewCache::new();
     }
 }
 
@@ -2443,6 +2518,91 @@ mod tests {
             SessionExtra { init_error: Some("boom".into()), ..SessionExtra::default() },
         );
         assert_eq!(init_shapes(&mut session, &bridge), vec!["init", "error"], "buffers 首批 results 被抑制");
+    }
+
+    #[test]
+    fn hidden_updates_last_results_for_resume() {
+        // 修正 A：hidden 重发路径与各 compute_* 一致，发 Results 前同步
+        // last_results（否则 hidden 切换后 resume 重放旧结果）
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
+        let bridge = FakeBridge::new(TextSearch {
+            matches: vec![text_match("/project/a.rs", 0, "foo"), text_match("/project/.env", 0, "foo")],
+            limit_hit: false,
+        });
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        // 默认隐藏关：.env 是 dotfile，首次查询就只剩 a.rs
+        assert_eq!(session.last_results.as_ref().map(|(i, _, _)| i.len()), Some(1), "查询后记录 1 条");
+        // 开隐藏：.env 回来，last_results 必须同步为 2 条
+        session.handle(Inbound::Hidden { on: true }, &bridge);
+        let Some((items, more, note)) = session.last_results.clone() else {
+            panic!("hidden 后 last_results 应有值");
+        };
+        assert_eq!((items.len(), more, note), (2, false, None), "hidden 后同步为新结果");
+        assert!(
+            items.iter().any(|i| i.id == "/project/.env:0"),
+            "重放内容含开隐藏后回归的 .env，实际 {items:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_lines_reuses_cache_across_calls() {
+        // 修正 B：snapshot_lines 首次拆行入缓存，之后直接返回缓存引用（不重拆）。
+        // 用「污染缓存」验证：若第二次调用重拆，污染会被覆盖
+        let mut session = lines_session("a\nb");
+        let first = session.snapshot_lines().cloned();
+        assert_eq!(first.as_deref(), Some(&["a".to_string(), "b".to_string()][..]), "首次调用拆行");
+        session.snap_lines.as_mut().unwrap().push("POLLUTED".into());
+        let second = session.snapshot_lines().cloned();
+        assert_eq!(
+            second.as_deref(),
+            Some(&["a".to_string(), "b".to_string(), "POLLUTED".to_string()][..]),
+            "第二次调用直接返回缓存，不重拆"
+        );
+        // 无快照：返回 None 且不 panic
+        let mut session = extra_session(Mode::Lines);
+        assert!(session.snapshot_lines().is_none(), "无快照返回 None");
+    }
+
+    #[test]
+    fn lines_query_reuses_snapshot_cache() {
+        // compute_lines 走 snapshot_lines：查询后的拆行缓存就位（首次拆行，后续
+        // 查询复用同一份，污染标记不被覆盖）
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = lines_session("foo\nbar");
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        assert_eq!(session.snap_lines.as_deref(), Some(&["foo".to_string(), "bar".to_string()][..]), "查询后缓存就位");
+        session.snap_lines.as_mut().unwrap().insert(0, "POLLUTED".into());
+        session.handle(Inbound::Query { q: "bar".into(), seq: 2 }, &bridge);
+        assert_eq!(
+            session.snap_lines.as_deref(),
+            Some(&["POLLUTED".to_string(), "foo".to_string(), "bar".to_string()][..]),
+            "第二次查询复用缓存，不重拆"
+        );
+    }
+
+    #[test]
+    fn set_resuming_clears_live_and_preview_cache() {
+        // 修正 C：关闭到恢复之间文件可能被改，set_resuming 失效实时预览与
+        // 磁盘预览缓存（resume 后的 cursor 重新取内容）
+        let _mock = mock_host();
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge = FakeBridge::new(search)
+            .with_file("/project/a.rs", "disk foo")
+            .with_document("a.rs", Document { version: 7, text: "doc foo".into() });
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        assert_eq!(session.live_lines.len(), 1, "cursor 后实时预览缓存就位");
+        session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        // live 命中后 read_file 未发生，preview_cache 仍空；手动塞一条验证被清
+        session.preview_cache.insert("/project/a.rs".into(), None, "stale".into());
+        session.set_resuming();
+        assert!(session.live_lines.is_empty(), "set_resuming 清空 live_lines");
+        assert!(
+            !session.preview_cache.get("/project/a.rs", None).is_some(),
+            "set_resuming 清空 preview_cache"
+        );
     }
 
     #[test]

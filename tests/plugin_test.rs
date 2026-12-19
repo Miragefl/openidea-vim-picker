@@ -936,3 +936,325 @@ fn search_logs_timing_info() {
     send(&mut plugin, &mock, r#"{"t":"query","q":"x","seq":2}"#);
     assert_eq!(mock.logs().len(), logs_before, "缓存命中不产生搜索日志");
 }
+
+// ---- Task 3：命令入口、权限、清单与版本 ----
+
+/// 记录每次 on_search 的 (pattern, regex, whole_word)：grep-word 预填链路断言用。
+type WordCalls = Rc<RefCell<Vec<(String, bool, bool)>>>;
+
+/// grep-word：单点光标落在词中 → init 预填光标词并打开整词开关；随后 query
+/// 使 on_search 收到 whole_word=true 且字面量快路径（regex=false）。
+#[test]
+fn grep_word_prefills_caret_word_with_whole_word() {
+    let mock = MockHost::install();
+    mock.open_editor("/project/src/a.rs", "rust", "fn foo_bar() {}", &[(0, 6, 0, 6)]);
+    mock.add_file("src/a.rs", "fn foo_bar() {}\n");
+    let calls: WordCalls = Rc::new(RefCell::new(Vec::new()));
+    let bucket = calls.clone();
+    mock.on_search(move |q: &TextQuery, _limit| {
+        bucket.borrow_mut().push((q.pattern.clone(), q.regex, q.whole_word));
+        Ok(TextSearch { matches: vec![m("src/a.rs", 0, 3, "fn foo_bar() {}")], limit_hit: false })
+    });
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep-word");
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { q, whole_word, mode, .. }) = msgs.first() else {
+        panic!("首条应是 init，实际 {msgs:?}");
+    };
+    assert_eq!(*mode, Mode::Grep, "grep-word 复用 grep 模式");
+    assert_eq!(q.as_deref(), Some("foo_bar"), "init 预填光标词");
+    assert!(*whole_word, "光标词预填同时打开整词开关");
+    // 页面按预填查询：整词透传宿主，无元字符走字面量快路径
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo_bar","seq":1}"#);
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[("foo_bar".to_string(), false, true)],
+        "on_search 收到 pattern=foo_bar, regex=false, whole_word=true"
+    );
+}
+
+/// grep-word：非空选区 → 预填选区文本且不打开整词。
+#[test]
+fn grep_word_selection_prefills_without_whole_word() {
+    // 非空选区（0,3)-(0,10)：选中文本 "foo_bar"
+    let mock = MockHost::install();
+    mock.open_editor("/project/src/a.rs", "rust", "fn foo_bar() {}", &[(0, 3, 0, 10)]);
+    mock.add_file("src/a.rs", "fn foo_bar() {}\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("src/a.rs", 0, 3, "fn foo_bar() {}")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep-word");
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { q, whole_word, .. }) = msgs.first() else {
+        panic!("应有 init，实际 {msgs:?}");
+    };
+    assert_eq!(q.as_deref(), Some("foo_bar"), "init 预填选区文本");
+    assert!(!*whole_word, "选区预填不开整词");
+}
+
+/// grep-word：光标落在空白上 → 不预填、不整词。
+#[test]
+fn grep_word_caret_on_whitespace_skips_prefill() {
+    let mock = MockHost::install();
+    mock.open_editor("/project/src/a.rs", "rust", "a  b", &[(0, 2, 0, 2)]);
+    mock.add_file("src/a.rs", "a  b\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep-word");
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { q, whole_word, .. }) = msgs.first() else {
+        panic!("应有 init，实际 {msgs:?}");
+    };
+    assert_eq!(q.as_deref(), None, "空白上不预填");
+    assert!(!*whole_word);
+}
+
+/// buffers 命令：mock 编辑器出现在首批 results（flag 标「当前」）；Enter 走
+/// open_editor 并回 opened。
+#[test]
+fn buffers_command_lists_open_editor_and_opens_on_enter() {
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+    mock.add_file("a.rs", "fn a() {}\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "buffers");
+    let (_, items, more) = last_results(&mock);
+    assert!(!more);
+    assert_eq!(items.len(), 1, "首批 results 含打开的编辑器");
+    assert_eq!(items[0].path, "a.rs");
+    assert_eq!(items[0].flag.as_deref(), Some("当前"), "mock 编辑器 active=true 未编辑 → flag 当前");
+    assert_eq!(items[0].line, None, "buffers 无行语义");
+    // Enter → open_editor + opened
+    send(&mut plugin, &mock, &format!(r#"{{"t":"open","id":"{}"}}"#, items[0].id));
+    assert!(picker_msgs(&mock).iter().any(|m| matches!(m, Outbound::Opened)), "Enter 应回 opened");
+}
+
+/// lines 命令：查询命中行带 hl 与行号；Enter 用 open_location 定位 (line, col)。
+#[test]
+fn lines_command_queries_and_opens_location() {
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "fn main() {}\nlet foo = 1;\n", &[]);
+    mock.add_file("a.rs", "fn main() {}\nlet foo = 1;\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "lines");
+    // init 只有 init（lines 查询驱动，不带首批）
+    assert!(matches!(picker_msgs(&mock).last(), Some(Outbound::Init { mode: Mode::Lines, .. })));
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].line, Some(1), "命中第 2 行（0-based 1）");
+    assert_eq!(items[0].path, "a.rs");
+    assert!(!items[0].hl.is_empty(), "命中行 hl 非空");
+    assert_eq!(items[0].col, Some(4), "col = 首个命中起点");
+    // Enter → open_location(path, line, col)
+    send(&mut plugin, &mock, &format!(r#"{{"t":"open","id":"{}"}}"#, items[0].id));
+    assert_eq!(
+        mock.opened_locations(),
+        vec![("/project/a.rs".to_string(), 1, 4)],
+        "Enter 定位 (path, line, col)"
+    );
+}
+
+/// diagnostics 两入口：工作区入口 error → warning → info（同档按路径行号）；
+/// 文件入口只剩当前编辑器文件；Enter 用 open_location 定位。
+#[test]
+fn diagnostics_workspace_and_file_entries() {
+    use openidea_plugin::{Diagnostic, Severity};
+    let mock = MockHost::install();
+    // 两个文件三种 severity：b.rs [error@5, warning@2]、a.rs [warning@9, info@3]
+    openidea_plugin::host::publish_diagnostics(
+        "/project/b.rs",
+        &[
+            Diagnostic::new(Range::new(Position::new(5, 0), Position::new(5, 1)), Severity::Error, "err b"),
+            Diagnostic::new(Range::new(Position::new(2, 0), Position::new(2, 1)), Severity::Warning, "warn b"),
+        ],
+    )
+    .unwrap();
+    openidea_plugin::host::publish_diagnostics(
+        "/project/a.rs",
+        &[
+            Diagnostic::new(Range::new(Position::new(9, 0), Position::new(9, 1)), Severity::Warning, "warn a"),
+            Diagnostic::new(Range::new(Position::new(3, 0), Position::new(3, 1)), Severity::Info, "info a"),
+        ],
+    )
+    .unwrap();
+    mock.add_file("a.rs", "x\n");
+    mock.add_file("b.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics");
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(
+        items.iter().map(|i| i.text.as_deref()).collect::<Vec<_>>(),
+        vec![Some("err b"), Some("warn a"), Some("warn b"), Some("info a")],
+        "severity 档位在前，warning 同档按路径行号（a.rs 先于 b.rs）"
+    );
+    // Enter 定位到 (line, col)
+    send(&mut plugin, &mock, &format!(r#"{{"t":"open","id":"{}"}}"#, items[0].id));
+    assert_eq!(
+        mock.opened_locations(),
+        vec![("/project/b.rs".to_string(), 5, 0)],
+        "Enter 定位到诊断起点"
+    );
+
+    // 文件入口（焦点编辑器在 a.rs）：只剩 a.rs 的两条
+    let mock = MockHost::install();
+    openidea_plugin::host::publish_diagnostics(
+        "/project/b.rs",
+        &[Diagnostic::new(Range::new(Position::new(5, 0), Position::new(5, 1)), Severity::Error, "err b")],
+    )
+    .unwrap();
+    openidea_plugin::host::publish_diagnostics(
+        "/project/a.rs",
+        &[
+            Diagnostic::new(Range::new(Position::new(9, 0), Position::new(9, 1)), Severity::Warning, "warn a"),
+            Diagnostic::new(Range::new(Position::new(3, 0), Position::new(3, 1)), Severity::Info, "info a"),
+        ],
+    )
+    .unwrap();
+    mock.open_editor("/project/a.rs", "rust", "x\n", &[]);
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file");
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(
+        items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
+        vec!["a.rs", "a.rs"],
+        "文件入口只剩当前编辑器文件"
+    );
+    assert_eq!(
+        items.iter().map(|i| i.text.as_deref()).collect::<Vec<_>>(),
+        vec![Some("warn a"), Some("info a")],
+        "文件入口按 severity 排序"
+    );
+}
+
+/// symbols 命令：查询出结果且 kind 透传；空查询回空 results 且不触宿主
+///（无 busy 消息即未调宿主）。
+#[test]
+fn symbols_command_passes_kind_and_skips_empty_query() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "fn main() {}\n");
+    mock.set_symbols(
+        "/project",
+        vec![openidea_plugin::SymbolInfo {
+            name: "main".into(),
+            kind: "function".into(),
+            container: None,
+            location: Location {
+                path: "/project/a.rs".into(),
+                range: Range::new(Position::new(0, 3), Position::new(0, 7)),
+            },
+        }],
+    );
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "symbols");
+    // 空查询：无 busy（不调宿主）、无首批 results
+    let msgs = picker_msgs(&mock);
+    assert!(!msgs.iter().any(|m| matches!(m, Outbound::Busy { .. })), "空查询不调宿主");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"ma","seq":1}"#);
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Results { items, .. }) =
+        msgs.iter().rev().find(|m| matches!(m, Outbound::Results { .. }))
+    else {
+        panic!("应有 results，实际 {msgs:?}");
+    };
+    assert_eq!(items.len(), 1, "mock 按子串过滤出 main");
+    assert_eq!(items[0].text.as_deref(), Some("main"));
+    assert_eq!(items[0].kind.as_deref(), Some("function"), "kind 透传");
+    assert_eq!(items[0].path, "a.rs");
+    assert_eq!(items[0].line, Some(0));
+}
+
+/// grep 查询后关闭弹窗：查询记入 history.grep（closed 路径的 record_history）。
+#[test]
+fn grep_close_records_history() {
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "foo\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    assert_eq!(
+        mock.storage().get("history.grep").map(|raw| openidea_vim_picker::history::parse(Some(raw.clone()))),
+        Some(vec!["foo".to_string()]),
+        "closed 时查询记入 history.grep"
+    );
+}
+
+/// 撤掉 editor.read 的降级：buffers 建会话报授权指引（Init + Error，无首批
+/// results）；grep 入口不受影响；diagnostics-file 只取 path 仍能列出诊断。
+#[test]
+fn denied_editor_read_degrades_with_init_error() {
+    // buffers：open_editors 需要 editor.read → init_error 授权指引
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    mock.add_file("a.rs", "foo\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "buffers");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，无首批 results，实际 {msgs:?}");
+    assert!(matches!(msgs[0], Outbound::Init { mode: Mode::Buffers, .. }));
+    assert!(
+        matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要授权 editor.read")),
+        "应报授权指引，实际 {msgs:?}"
+    );
+
+    // grep：不触编辑器，正常出首批（init），无 error
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    mock.add_file("a.rs", "foo\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    let msgs = picker_msgs(&mock);
+    assert!(matches!(msgs.first(), Some(Outbound::Init { mode: Mode::Grep, .. })), "grep 正常出 init");
+    assert!(!msgs.iter().any(|m| matches!(m, Outbound::Error { .. })), "grep 无 error");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items.len(), 1, "grep 查询照常出结果");
+
+    // diagnostics-file：只取 path（不读文本），无 editor.read 仍能列出当前文件诊断
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    openidea_plugin::host::publish_diagnostics(
+        "/project/a.rs",
+        &[openidea_plugin::Diagnostic::new(
+            Range::new(Position::new(2, 0), Position::new(2, 1)),
+            openidea_plugin::Severity::Error,
+            "err a",
+        )],
+    )
+    .unwrap();
+    mock.open_editor("/project/a.rs", "rust", "x\n", &[]);
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file");
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items.len(), 1, "无 editor.read 仍列出当前文件诊断");
+    assert_eq!(items[0].text.as_deref(), Some("err a"));
+}
+
+/// 无会话时页面 ready{mode:"buffers"}（看门狗重连）：重建 buffers 会话并出
+/// [Init, Results]，不 reveal。
+#[test]
+fn ready_without_session_rebuilds_buffers_session() {
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+    mock.add_file("a.rs", "fn a() {}\n");
+    let mut plugin = VimPicker::default();
+    let reveals_before = mock.revealed_views().len();
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"buffers"}"#);
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "重建出 [Init, Results]，实际 {msgs:?}");
+    assert!(matches!(&msgs[0], Outbound::Init { mode: Mode::Buffers, .. }));
+    let Some(Outbound::Results { mode, items, .. }) = msgs.last() else {
+        panic!("应有首批 results，实际 {msgs:?}");
+    };
+    assert_eq!(*mode, Mode::Buffers);
+    assert_eq!(items.len(), 1, "重建的 buffers 会话照常出候选");
+    assert_eq!(items[0].path, "a.rs");
+    assert_eq!(mock.revealed_views().len(), reveals_before, "重建不 reveal");
+}

@@ -16,12 +16,71 @@ pub mod settings;
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin};
 
+use crate::editor::SnapErr;
 use proto::{Inbound, Mode, Outbound};
 use session::{HostBridge, Session, SessionExtra, FIND_LIMIT};
 use settings::Settings;
 
 /// 弹窗 id（与 plugin.toml 的 `[[contributes.dialogs]]` 一致）。
 const DIALOG_ID: &str = "picker";
+
+/// 命令入口的取数需求：[`VimPicker::build_session`] 按它决定建会话前要取样
+/// 哪些宿主数据（编辑器快照 / 打开编辑器 / 诊断）。任何取数失败都降级为
+/// `SessionExtra.init_error`（仍建会话并打开弹窗，首批只发 Init + Error）。
+enum Launch {
+    /// 无附加取数（grep / files / symbols）。
+    Plain,
+    /// 取焦点编辑器快照并预填光标词 / 选区（grep-word；命中词同时开整词）。
+    GrepWord,
+    /// 列出本窗口打开中的编辑器（buffers 候选）。
+    Buffers,
+    /// 取焦点编辑器快照但不预填（lines 数据源）。
+    Lines,
+    /// 取诊断（diagnostics 两入口）。
+    Diagnostics {
+        /// true：文件入口——只取当前编辑器 path（不调快照、不读文本，没有
+        /// `editor.read` 也能用）。
+        file: bool,
+    },
+}
+
+/// 命令 id → (初始模式, 取数需求)。
+/// - 返回：解析结果；未知 id 报 `Error::NotFound`
+fn launch_of(id: &str) -> Result<(Mode, Launch), Error> {
+    let mapped = match id {
+        "grep" => (Mode::Grep, Launch::Plain),
+        "files" => (Mode::Files, Launch::Plain),
+        "symbols" => (Mode::Symbols, Launch::Plain),
+        "grep-word" => (Mode::Grep, Launch::GrepWord),
+        "buffers" => (Mode::Buffers, Launch::Buffers),
+        "lines" => (Mode::Lines, Launch::Lines),
+        "diagnostics" => (Mode::Diagnostics, Launch::Diagnostics { file: false }),
+        "diagnostics-file" => (Mode::Diagnostics, Launch::Diagnostics { file: true }),
+        other => return Err(Error::NotFound(format!("command {other}"))),
+    };
+    Ok(mapped)
+}
+
+/// 宿主 `Error` 折进 [`SnapErr`]（`Denied` 单独识别给授权指引，其余包 `Other`）；
+/// host 通道（problems / open_editors）不返回 SnapErr，统一经这里进入 [`data_error`]。
+fn snap_err_of(e: Error) -> SnapErr {
+    match e {
+        Error::Denied(c) => SnapErr::Denied(c),
+        other => SnapErr::Other(other),
+    }
+}
+
+/// 取数失败的统一文案映射：未授权给可操作的授权指引，无编辑器给聚焦提示，
+/// 其余原样透传。
+/// - `e`: 快照或宿主桥的错误
+/// - 返回：可直接展示的中文文案（`SessionExtra.init_error`）
+fn data_error(e: SnapErr) -> String {
+    match e {
+        SnapErr::Denied(c) => format!("需要授权 {c}：Settings › Plugins › Vim Picker"),
+        SnapErr::NoEditor => "需要先聚焦一个编辑器".into(),
+        SnapErr::Other(e) => format!("获取数据失败：{e}"),
+    }
+}
 
 /// 插件实例：持有一个可选会话，弹窗 `closed` 时整体丢弃。
 #[derive(Default)]
@@ -35,19 +94,20 @@ pub struct VimPicker {
 
 /// 真实宿主桥：全部走 `openidea_plugin::host`（`cargo test` 下即 MockHost）。
 /// 项目句柄来自消息事件的调用上下文；项目缺失时各调用返回 NotFound。
-struct RealHost {
+/// `Project` 是宿主资源句柄、不实现 `Clone`，故持借用而非 owned。
+struct RealHost<'a> {
     /// 当前窗口的项目（`None`：项目已关闭）。
-    project: Option<openidea_plugin::Project>,
+    project: Option<&'a openidea_plugin::Project>,
 }
 
-impl RealHost {
+impl RealHost<'_> {
     /// 项目缺失时统一报错。
     fn project(&self) -> Result<&openidea_plugin::Project, Error> {
-        self.project.as_ref().ok_or_else(|| Error::NotFound("project closed".into()))
+        self.project.ok_or_else(|| Error::NotFound("project closed".into()))
     }
 }
 
-impl HostBridge for RealHost {
+impl HostBridge for RealHost<'_> {
     fn search_text(&self, query: &openidea_plugin::TextQuery, limit: u32) -> Result<openidea_plugin::TextSearch, Error> {
         self.project()?.search_text(query, limit)
     }
@@ -96,28 +156,24 @@ impl HostBridge for RealHost {
 }
 
 impl VimPicker {
-    /// 命令入口（grep / files / resume）：无项目报错（resume 除外——会话里
-    /// 已有 root，不要求当前有项目）；有项目时载入设置、取文件列表、建会话
-    /// 并打开弹窗。
-    /// - `id`: 命令 id，`grep` / `files` / `resume`
-    /// - `ctx`: 调用上下文（取当前项目）
+    /// 命令入口：无项目报错（resume 除外——会话里已有 root，不要求当前有
+    /// 项目）；未知 id 报 NotFound；有项目时按命令的取数需求建会话并打开弹窗。
+    /// - `id`: 命令 id（grep / files / symbols / grep-word / buffers / lines /
+    ///   diagnostics / diagnostics-file / resume）
+    /// - `ctx`: 调用上下文（取当前项目与焦点编辑器）
     /// - 返回：`Ok(None)`（命令不向用户展示文本）或 `Err`
     fn open_picker(&mut self, id: &str, ctx: &Invocation) -> Result<Option<String>, Error> {
         // resume 恢复上次会话（查询 / 结果 / 活动行原样重放）：不要求项目在开，
-        // 放在无项目检查之前
+        // 放在无项目检查与未知 id 判断之前
         if id == "resume" {
             return self.resume_last_session(ctx);
         }
-        let mode = match id {
-            "grep" => Mode::Grep,
-            "files" => Mode::Files,
-            other => return Err(Error::NotFound(format!("command {other}"))),
-        };
+        let (mode, launch) = launch_of(id)?;
         // 无打开的项目：直接报错，不弹窗
         let Some(project) = ctx.project() else {
             return Err("没有打开的项目".into());
         };
-        let session = self.build_session(mode, &project)?;
+        let session = self.build_session(mode, &project, ctx, launch)?;
         // 弹窗是否已开着（closed 事件才置 None）
         let reopened = self.session.is_some();
         if reopened {
@@ -152,11 +208,20 @@ impl VimPicker {
         Ok(None)
     }
 
-    /// 载入设置、find_files 一次并建会话（命令入口与页面 Ready 重连共用）。
+    /// 载入设置、find_files 一次、按取数需求取样附加数据并建会话（命令入口
+    /// 与页面 Ready 重连共用）。
     /// - `mode`: 初始模式
-    /// - `project`: 当前项目句柄（取根目录、读文件列表）
-    /// - 返回：新会话；无项目 / find_files 的索引产物见 [`session::build_file_index`]
-    fn build_session(&self, mode: Mode, project: &openidea_plugin::Project) -> Result<session::Session, Error> {
+    /// - `project`: 当前项目句柄（取根目录、读文件列表、history 的 bridge）
+    /// - `inv`: 调用上下文（焦点编辑器快照）
+    /// - `launch`: 命令的取数需求（决定 SessionExtra 内容）
+    /// - 返回：新会话；find_files / 附加取数的失败都降级为会话内错误文案
+    fn build_session(
+        &self,
+        mode: Mode,
+        project: &openidea_plugin::Project,
+        inv: &Invocation,
+        launch: Launch,
+    ) -> Result<session::Session, Error> {
         let settings = Settings::load();
         let root = project.root()?;
         // find_files 一次：成功 → 经纯函数拆出 (allowlist, 候选, 截断标志)；
@@ -175,7 +240,86 @@ impl VimPicker {
                 Some(format!("文件列表获取失败：{e}")),
             ),
         };
-        Ok(Session::new(mode, settings, root, index, find_error, SessionExtra::default()))
+        let extra = self.sample_extra(mode, project, inv, &root, launch);
+        Ok(Session::new(mode, settings, root, index, find_error, extra))
+    }
+
+    /// 按 launch 取样 [`SessionExtra`]：历史必取（storage 通道），其余按需取数。
+    /// 取数失败统一降级为 `init_error`——会话仍建立、弹窗仍打开，首批只发
+    /// Init + Error（`initial_messages` 的修正行为）。
+    /// - `mode`: 初始模式（历史分键用）
+    /// - `project`: 项目句柄（bridge 的项目；storage 通道不需要它）
+    /// - `inv`: 调用上下文（焦点编辑器）
+    /// - `root`: 项目根（快照展示路径）
+    /// - `launch`: 命令的取数需求
+    fn sample_extra(
+        &self,
+        mode: Mode,
+        project: &openidea_plugin::Project,
+        inv: &Invocation,
+        root: &str,
+        launch: Launch,
+    ) -> SessionExtra {
+        let bridge = RealHost { project: Some(project) };
+        // 历史与模式相关：全部入口都下发（页面上/下键召回）
+        let mut extra = SessionExtra {
+            history: crate::history::load(&bridge, mode),
+            ..SessionExtra::default()
+        };
+        match launch {
+            Launch::Plain => {}
+            Launch::GrepWord => match crate::editor::snapshot(inv, root) {
+                Ok(snap) => {
+                    // 非空选区优先：预填选区摘要（不开整词）；单点光标落在词上
+                    // → 预填光标词并打开整词（Telescope 光标词语义）；空白 /
+                    // 标点上不预填
+                    match &snap.selection {
+                        Some(text) => extra.prefill = Some(text.clone()),
+                        None => {
+                            if let Some(word) =
+                                snap.caret.and_then(|caret| crate::editor::word_at(&snap.text, caret))
+                            {
+                                extra.prefill = Some(word);
+                                extra.whole_word = true;
+                            }
+                        }
+                    }
+                    extra.editor = Some(snap);
+                }
+                Err(e) => extra.init_error = Some(data_error(e)),
+            },
+            Launch::Buffers => match bridge.open_editors() {
+                // 标签页顺序即候选顺序，会话内不再触宿主
+                Ok(list) => extra.open_editors = list,
+                Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
+            },
+            Launch::Lines => match crate::editor::snapshot(inv, root) {
+                // 只放快照（lines 数据源），不预填
+                Ok(snap) => extra.editor = Some(snap),
+                Err(e) => extra.init_error = Some(data_error(e)),
+            },
+            Launch::Diagnostics { file } => {
+                // 文件入口只取当前编辑器 path（不调 snapshot、不读文本——没有
+                // editor.read 也能列出当前文件诊断）；无焦点编辑器降级 init_error
+                let filter = if file {
+                    match inv.editor() {
+                        Some(editor) => Some(editor.path()),
+                        None => {
+                            extra.init_error = Some(data_error(SnapErr::NoEditor));
+                            return extra;
+                        }
+                    }
+                } else {
+                    None
+                };
+                // file 入口宿主已按文件过滤（problems(Some(path))），flatten 仍传 None
+                match bridge.problems(filter.as_deref()) {
+                    Ok(list) => extra.problems = crate::problems::flatten(list, None),
+                    Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
+                }
+            }
+        }
+        extra
     }
 
     /// 把新会话的 init + 首批 results post 给页面（init / 首批 results 由
@@ -188,7 +332,8 @@ impl VimPicker {
         mut session: session::Session,
         project: Option<openidea_plugin::Project>,
     ) -> Result<(), Error> {
-        let bridge = RealHost { project };
+        // owned 句柄只被借用（bridge 存活期内），结束后照常接管会话
+        let bridge = RealHost { project: project.as_ref() };
         for out in session.initial_messages(&bridge) {
             host::post_view_message(DIALOG_ID, &Outbound::encode(&out))?;
         }
@@ -199,12 +344,21 @@ impl VimPicker {
     /// 无会话时收到 Ready 的重建路径（N2）：缺省 mode 视为 Grep；无项目报错
     /// （与命令入口一致）。不 reveal——弹窗本来就开着。
     /// - `mode`: ready 携带的期望模式
-    /// - `ctx`: 调用上下文（取当前项目）
+    /// - `ctx`: 调用上下文（取当前项目与焦点编辑器）
     fn rebuild_from_ready(&mut self, mode: Option<Mode>, ctx: &Invocation) -> Result<(), Error> {
         let Some(project) = ctx.project() else {
             return Err("没有打开的项目".into());
         };
-        let session = self.build_session(mode.unwrap_or(Mode::Grep), &project)?;
+        let mode = mode.unwrap_or(Mode::Grep);
+        // 重连后无法区分是否文件入口：diagnostics 退化为工作区入口（重连
+        // 场景可接受，见派发方案）
+        let launch = match mode {
+            Mode::Grep | Mode::Files | Mode::Symbols => Launch::Plain,
+            Mode::Buffers => Launch::Buffers,
+            Mode::Lines => Launch::Lines,
+            Mode::Diagnostics => Launch::Diagnostics { file: false },
+        };
+        let session = self.build_session(mode, &project, ctx, launch)?;
         self.post_initial(session, Some(project))
     }
 }
@@ -232,7 +386,8 @@ impl Views for VimPicker {
         // last_session（resume 命令的恢复源），当前会话清空
         if event.closed() {
             if let Some(mut session) = self.session.take() {
-                let bridge = RealHost { project: ctx.project() };
+                let project = ctx.project();
+                let bridge = RealHost { project: project.as_ref() };
                 // storage 通道不需要项目句柄；保存失败静默（历史丢失不影响主流程）
                 session.record_history(&bridge);
                 self.last_session = Some(session);
@@ -263,7 +418,8 @@ impl Views for VimPicker {
             }
             return Ok(());
         };
-        let bridge = RealHost { project: ctx.project() };
+        let project = ctx.project();
+        let bridge = RealHost { project: project.as_ref() };
         for out in session.handle(msg, &bridge) {
             host::post_view_message(DIALOG_ID, &Outbound::encode(&out))?;
         }
