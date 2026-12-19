@@ -13,7 +13,7 @@ use openidea_plugin::{Error, FileStat, LogLevel, TextQuery, TextSearch, host};
 use regex::Regex;
 
 use crate::preview::{PreviewCache, split_lines, window, highlight_all};
-use crate::proto::{Inbound, Item, Mode, Outbound};
+use crate::proto::{Inbound, Item, Mode, Outbound, PreviewHl};
 use crate::search::{self, regex_hl, rel_to_root};
 use crate::settings::Settings;
 
@@ -51,6 +51,8 @@ pub const DEFAULT_SPLIT: f64 = 0.4;
 pub const SPLIT_RANGE: (f64, f64) = (0.2, 0.6);
 /// `find_files` 候选上限（设计稿 §5.2）。
 pub const FIND_LIMIT: u32 = 50_000;
+/// 实时预览缓存（`live_lines`）容量：条数超过时整体清空再插。
+pub const LIVE_LINES_CAP: usize = 8;
 
 /// `find_files` 结果的索引产物（[`build_file_index`] 的返回值）。
 pub struct FileIndex {
@@ -156,8 +158,9 @@ pub struct Session {
     pub seq: u64,
     /// 当前查询的本地正则（grep 模式；hl 与预览高亮共用）。
     pub regex: Option<Regex>,
-    /// 最近一次 `(q, TextSearch)` 缓存：hidden / mode 切换不重调宿主。
-    pub grep_cache: Option<(String, TextSearch)>,
+    /// 最近一次 `(q, whole_word, TextSearch)` 缓存：hidden / mode 切换不重调
+    /// 宿主；整词开关参与键（切换开关后不得误用旧缓存）。
+    pub grep_cache: Option<(String, bool, TextSearch)>,
     /// id → (绝对路径, 行号, 首个匹配列)：cursor / open 查表。
     pub table: HashMap<String, (String, u32, u32)>,
     /// 预览文本缓存（LRU 8，mtime 失效）。
@@ -184,6 +187,10 @@ pub struct Session {
     pub active_id: Option<String>,
     /// true：本次 init 是 resume（恢复上次的查询与活动行；骨架期恒 false）。
     pub resuming: bool,
+    /// 实时预览缓存：绝对路径 → (document 版本, 已拆行)。document 来源的预览
+    /// 同路径直接复用（不调宿主）；版本号记录打开时的文档版本，供后续文档
+    /// 变更事件比对失效。条数超过 [`LIVE_LINES_CAP`] 时整体清空再插。
+    pub live_lines: HashMap<String, (u64, Vec<String>)>,
 }
 
 impl Session {
@@ -229,6 +236,7 @@ impl Session {
             last_results: None,
             active_id: None,
             resuming: false,
+            live_lines: HashMap::new(),
         }
     }
 
@@ -253,13 +261,44 @@ impl Session {
         self.initial_messages(bridge)
     }
 
-    /// 弹窗打开后的首批出站消息：init（模式、隐藏开关、分栏比例、
-    /// filesTruncated、预填 q、整词开关、历史、resume 标志），files 模式
-    /// 再带首批 results（find_files 失败则由 compute_files 发 error）；
-    /// buffers / diagnostics 随 init 带首批占位 results；init_error 有值时
-    /// init 后紧跟一条 error。页面 ready 与 lib.rs 的重入路径（弹窗已开时
-    /// 再运行命令）两条路径共用。
+    /// 弹窗打开后的首批出站消息。两条路径：
+    ///
+    /// **普通路径**（`resuming == false`）：init（模式、隐藏开关、分栏比例、
+    /// filesTruncated、预填 q、整词开关、历史），files / buffers / diagnostics
+    /// 再带首批 results；init_error 有值时只发 Init + Error（修正：空 results
+    /// 会用「无匹配」盖掉错误提示，故首批一并抑制）。
+    ///
+    /// **resume 路径**（`resuming == true`）：init（resume=true、q=上次查询、
+    /// active=活动行下标）+ 上次的 results 原样重放；不调宿主、不重算、
+    /// 不发 init_error。
+    ///
+    /// 页面 ready 与 lib.rs 的重入路径（弹窗已开时再运行命令）两条路径共用。
     pub fn initial_messages(&mut self, bridge: &dyn HostBridge) -> Vec<Outbound> {
+        if self.resuming {
+            // resume：恢复上次的查询与活动行；last_results 缺失时发空 items 的 results
+            let (items, more, note) = match self.last_results.clone() {
+                Some((items, more, note)) => (items, more, note),
+                None => (Vec::new(), false, None),
+            };
+            // 活动行下标：active_id 在上次 items 里的位置（找不到为 None）
+            let active = self
+                .active_id
+                .as_ref()
+                .and_then(|id| items.iter().position(|i| &i.id == id));
+            let init = Outbound::Init {
+                mode: self.mode,
+                show_hidden: self.show_hidden,
+                split: read_split(bridge),
+                files_truncated: self.files_truncated,
+                q: Some(self.q.clone()),
+                whole_word: self.whole_word,
+                history: self.history.clone(),
+                resume: true,
+                active,
+            };
+            let results = Outbound::Results { seq: self.seq, mode: self.mode, items, more, note };
+            return vec![init, results];
+        }
         let mut out = vec![Outbound::Init {
             mode: self.mode,
             show_hidden: self.show_hidden,
@@ -268,18 +307,20 @@ impl Session {
             q: self.prefill.clone(),
             whole_word: self.whole_word,
             history: self.history.clone(),
-            resume: self.resuming,
+            resume: false,
             active: None,
         }];
-        // init_error 紧跟 init（建会话期间的附加错误，如编辑器快照失败）
+        // init_error 有值时只发 Init + Error，不带首批 results（页面的空 results
+        // 会以「无匹配」盖掉错误提示）
         if let Some(err) = self.init_error.clone() {
             out.push(Outbound::Error { msg: err });
+            return out;
         }
         if self.mode == Mode::Files {
             out.extend(self.compute_files());
         }
         // buffers / diagnostics 的候选在会话里（建会话时取样），随 init 出首批；
-        // lines / symbols 骨架期不带首批（查询驱动）
+        // lines / symbols 查询驱动，不带首批
         match self.mode {
             Mode::Buffers => out.extend(self.compute_buffers()),
             Mode::Diagnostics => out.extend(self.compute_diagnostics()),
@@ -306,9 +347,15 @@ impl Session {
         }
     }
 
-    /// mode：切换后用当前 q 在新模式下重算并重发（seq 不变）。
+    /// mode：仅当当前模式与目标模式都属于 grep | files 时才切换并重算（Tab 只
+    /// 在这两个模式间循环）。新模式（buffers / lines / diagnostics / symbols）
+    /// 是独立入口命令，Tab 不可达：收到切换消息不改 `self.mode`、不出站。
     fn on_mode(&mut self, mode: Mode, bridge: &dyn HostBridge) -> Vec<Outbound> {
         if mode == self.mode {
+            return Vec::new();
+        }
+        // 新模式不可经 Tab 进入/离开：直接忽略（不改状态不出站）
+        if !(matches!(self.mode, Mode::Grep | Mode::Files) && matches!(mode, Mode::Grep | Mode::Files)) {
             return Vec::new();
         }
         self.mode = mode;
@@ -317,8 +364,7 @@ impl Session {
             Mode::Files => self.compute_files(),
             // grep：空查询发空 results；有缓存不调宿主；缓存缺失才调
             Mode::Grep => self.compute_grep(bridge),
-            // buffers / lines / diagnostics / symbols：骨架期不重算不出站
-            //（首批只在 init / query 驱动，见 compute_* 占位）
+            // 上方拦截已保证只有 Grep / Files 可达
             _ => Vec::new(),
         }
     }
@@ -335,13 +381,13 @@ impl Session {
             // files：候选重算即可
             Mode::Files => out.extend(self.compute_files()),
             Mode::Grep => {
-                // 仅当有当前 q 的缓存时重过滤重发（按原 seq）
+                // 仅当有当前 q + 整词开关的缓存时重过滤重发（按原 seq）
                 let cached = self
                     .grep_cache
                     .as_ref()
-                    .filter(|(q, _)| *q == self.q)
+                    .filter(|(q, ww, _)| *q == self.q && *ww == self.whole_word)
                     .cloned()
-                    .map(|(_, s)| s);
+                    .map(|(_, _, s)| s);
                 if let (Some(search), Some(regex)) = (cached, self.regex.clone()) {
                     let (items, more) = self.grep_items(&search, &regex);
                     out.push(Outbound::Results { seq: self.seq, mode: Mode::Grep, items, more, note: None });
@@ -360,46 +406,101 @@ impl Session {
         Vec::new()
     }
 
-    /// cursor：查表 → 读文件（LRU 缓存，mtime 失效）→ 开窗 → 高亮 → preview。
+    /// cursor：查表 → 取文本（lines 用编辑器快照；其余先 document 实时内容、
+    /// 未命中回落 stat + read_file）→ 开窗 → 高亮 → preview。
+    /// 未知 id 静默；成功查表即记录 `active_id`（resume 恢复活动行用）。
     fn on_cursor(&mut self, id: &str, bridge: &dyn HostBridge) -> Vec<Outbound> {
         let Some(&(ref path, line, _)) = self.table.get(id) else {
             // 未知 id 静默忽略（设计稿 §6）：迟到的旧 id 对用户不可操作，
             // 报错只会把正常弹窗变成错误态
             return Vec::new();
         };
-        let path = path.clone();
-        let rel = rel_to_root(&path, &self.root).unwrap_or(&path).to_string();
-        // mtime 失效缓存：stat 失败按 None 处理（缓存键一致仍可命中）
-        let mtime = bridge.stat(&path).ok().and_then(|s| s.modified);
-        let text = match self.preview_cache.get(&path, mtime) {
-            Some(text) => text.to_string(),
-            None => match bridge.read_file(&path) {
-                Ok(text) => {
-                    self.preview_cache.insert(path.clone(), mtime, text.clone());
-                    text
+        let (path, line) = (path.clone(), line);
+        // 记录活动行：无论预览成功与否，页面光标确实停在这一行
+        self.active_id = Some(id.to_string());
+        // 取 (全文, 已拆行)。Lines 模式不触宿主；其余模式 document 优先（实时
+        // 内容，含未保存修改），未命中回落磁盘读取
+        let (text, lines) = if self.mode == Mode::Lines {
+            // 无快照时结果表为空，cursor 不可达；防御性静默
+            let Some(snap) = self.editor.as_ref() else {
+                return Vec::new();
+            };
+            let text = snap.text.clone();
+            let lines = split_lines(&text);
+            (text, lines)
+        } else if let Some((_, lines)) = self.live_lines.get(&path).cloned() {
+            // 同路径已缓存（document 版本化内容）：直接复用，不调宿主。
+            // window 的大文件判定用重建文本的近似字节长度（差 \r 与结尾换行，
+            // 对 200 KB 量级判定无影响）
+            let text = lines.join("\n");
+            (text, lines)
+        } else {
+            let rel = rel_to_root(&path, &self.root).unwrap_or(&path).to_string();
+            match bridge.document(&rel) {
+                Ok(doc) => {
+                    // 含 NUL 字节视为二进制（document 与 read_file 同一判定）
+                    if doc.text.contains('\0') {
+                        return vec![Outbound::PreviewError { id: id.to_string(), msg: "二进制文件".into() }];
+                    }
+                    let lines = split_lines(&doc.text);
+                    // 容量控制：条数到上限整体清空再插（实时预览缓存精度优先）
+                    if self.live_lines.len() >= LIVE_LINES_CAP {
+                        self.live_lines.clear();
+                    }
+                    self.live_lines.insert(path.clone(), (doc.version, lines.clone()));
+                    (doc.text, lines)
                 }
-                Err(e) => {
-                    return vec![Outbound::PreviewError { id: id.to_string(), msg: format!("读取失败：{e}") }];
+                Err(_) => {
+                    // 回落磁盘路径：mtime 失效缓存，stat 失败按 None 处理
+                    let mtime = bridge.stat(&path).ok().and_then(|s| s.modified);
+                    let text = match self.preview_cache.get(&path, mtime) {
+                        Some(text) => text.to_string(),
+                        None => match bridge.read_file(&path) {
+                            Ok(text) => {
+                                self.preview_cache.insert(path.clone(), mtime, text.clone());
+                                text
+                            }
+                            Err(e) => {
+                                return vec![Outbound::PreviewError {
+                                    id: id.to_string(),
+                                    msg: format!("读取失败：{e}"),
+                                }];
+                            }
+                        },
+                    };
+                    // 含 NUL 字节视为二进制（read_file 只能回 UTF-8，NUL 是二进制的信号）
+                    if text.contains('\0') {
+                        return vec![Outbound::PreviewError { id: id.to_string(), msg: "二进制文件".into() }];
+                    }
+                    let lines = split_lines(&text);
+                    (text, lines)
                 }
-            },
+            }
         };
-        // 含 NUL 字节视为二进制（read_file 只能回 UTF-8，NUL 是二进制的信号）
-        if text.contains('\0') {
-            return vec![Outbound::PreviewError { id: id.to_string(), msg: "二进制文件".into() }];
-        }
-        let lines = split_lines(&text);
-        // files 模式固定看文件头；grep 模式居中到匹配行
-        let center = if self.mode == Mode::Files { 0 } else { line };
+        // 居中：files / buffers 固定看文件头；其余（grep / lines / diagnostics /
+        // symbols）居中到匹配行
+        let center = if matches!(self.mode, Mode::Files | Mode::Buffers) { 0 } else { line };
         let win = window(&text, &lines, center);
-        // grep 模式用同一份本地正则只对窗口内行算 hl（行号加 first 偏移）；
-        // files 模式无高亮
-        let hl = match (self.mode, &self.regex) {
-            (Mode::Grep, Some(regex)) => highlight_all(regex, &win.lines, win.first),
+        // 高亮：grep 用同一份本地正则对窗口内行算 hl；lines 只标活动行（用
+        // results 里该 item 的 hl 区间）；其余模式无高亮
+        let hl = match self.mode {
+            Mode::Grep => match &self.regex {
+                Some(regex) => highlight_all(regex, &win.lines, win.first),
+                None => Vec::new(),
+            },
+            Mode::Lines => self
+                .last_results
+                .as_ref()
+                .and_then(|(items, _, _)| items.iter().find(|i| i.id == id))
+                .map(|i| {
+                    i.hl.iter().map(|&(s, e)| PreviewHl { line, col: s, len: e - s }).collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
         vec![Outbound::Preview {
             id: id.to_string(),
-            path: rel,
+            path: rel_to_root(&path, &self.root).unwrap_or(&path).to_string(),
             line: center,
             first: win.first,
             lines: win.lines,
@@ -408,14 +509,27 @@ impl Session {
         }]
     }
 
-    /// open：查表 → open_location(path, line, col)（定位到首个匹配列，Telescope 行为）
-    /// → opened / error。open 是用户主动动作，未知 id 仍报错提示。
+    /// open：查表 → 打开（buffers 用 `open_editor(abs, None)` 打开文件本身；
+    /// 其余模式 `open_location(path, line, col)` 定位到首个匹配列，Telescope
+    /// 行为）→ opened + 记历史 / error。open 是用户主动动作，未知 id 仍报错
+    /// 提示。
     fn on_open(&mut self, id: &str, bridge: &dyn HostBridge) -> Vec<Outbound> {
         let Some(&(ref path, line, col)) = self.table.get(id) else {
             return vec![Outbound::Error { msg: "未知的结果 id".into() }];
         };
-        match bridge.open_location(path, line, col) {
-            Ok(()) => vec![Outbound::Opened],
+        let path = path.clone();
+        let result = if self.mode == Mode::Buffers {
+            // buffers 打开文件（不定位：位置由 IDE 自身的标签页状态决定）
+            bridge.open_editor(&path, None)
+        } else {
+            bridge.open_location(&path, line, col)
+        };
+        match result {
+            Ok(()) => {
+                // 打开成功才算一次有效查询：记入当前模式的历史
+                self.record_history(bridge);
+                vec![Outbound::Opened]
+            }
             Err(e) => vec![Outbound::Error { msg: format!("打开失败：{e}") }],
         }
     }
@@ -428,10 +542,11 @@ impl Session {
             // 空查询：清空列表（页面显示「输入正则开始搜索」）
             self.regex = None;
             self.table.clear();
+            self.last_results = Some((Vec::new(), false, None));
             return vec![Outbound::Results { seq: self.seq, mode: Mode::Grep, items: Vec::new(), more: false, note: None }];
         }
         let case_sensitive = self.settings.case_mode.resolve(&self.q);
-        let matcher = match search::build_matcher(&self.q, case_sensitive) {
+        let matcher = match search::build_matcher(&self.q, case_sensitive, self.whole_word) {
             Ok(matcher) => matcher,
             // 非法正则：发 error 且不调宿主；结果表一并清空
             Err(e) => {
@@ -445,9 +560,9 @@ impl Session {
         let cached = self
             .grep_cache
             .as_ref()
-            .filter(|(q, _)| *q == self.q)
+            .filter(|(q, ww, _)| *q == self.q && *ww == self.whole_word)
             .cloned()
-            .map(|(_, s)| s);
+            .map(|(_, _, s)| s);
         // 缓存命中则不调宿主也不发 busy；否则放大 2 倍调 search_text（N5：过滤
         // 在客户端，放大倍数越大宿主对每个命中文件二次加载越慢；上限与宿主一致 10_000）
         let mut called_host = false;
@@ -463,7 +578,8 @@ impl Session {
                 pattern: self.q.clone(),
                 regex: !matcher.literal,
                 case_sensitive,
-                whole_word: false,
+                // 整词匹配透传宿主（本地侧由 build_matcher 的 \b 边界承担）
+                whole_word: self.whole_word,
                 include: Vec::new(),
                 exclude: Vec::new(),
             };
@@ -481,7 +597,7 @@ impl Session {
                             search.limit_hit
                         ),
                     );
-                    self.grep_cache = Some((self.q.clone(), search.clone()));
+                    self.grep_cache = Some((self.q.clone(), self.whole_word, search.clone()));
                     search
                 }
                 Err(e) => {
@@ -507,6 +623,8 @@ impl Session {
             }
         };
         let (items, more) = self.grep_items(&search, &matcher.regex);
+        // 发 Results 前记录（resume 与模式往返恢复用）
+        self.last_results = Some((items.clone(), more, None));
         out.push(Outbound::Results { seq: self.seq, mode: Mode::Grep, items, more, note: None });
         if called_host {
             // 走过宿主调用：结果之后收掉转圈
@@ -582,35 +700,298 @@ impl Session {
             self.table.insert(id.clone(), (abs, 0, 0));
             items.push(Item { id, path: key.clone(), line: None, text: None, hl, col: None, flag: None, kind: None, tone: None });
         }
+        // 发 Results 前记录（resume 与模式往返恢复用）
+        self.last_results = Some((items.clone(), more, None));
         vec![Outbound::Results { seq: self.seq, mode: Mode::Files, items, more, note: None }]
     }
 
-    /// buffers 占位（骨架）：清空结果表回空 results；真实候选（open_editors）
-    /// 的过滤打分在后续任务接入。
+    /// buffers 主流程：候选为建会话时取样的 `open_editors`（标签页顺序），
+    /// 不调宿主。空查询：按标签页顺序取前 max_results；有查询：`rank_strings`
+    /// 对相对路径打分，hl 作用于路径。flag 标记脏缓冲与活动编辑器。
     fn compute_buffers(&mut self) -> Vec<Outbound> {
+        let limit = self.settings.max_results as usize;
         self.table.clear();
-        vec![Outbound::Results { seq: self.seq, mode: self.mode, items: vec![], more: false, note: None }]
+        let (items, more) = if self.q.is_empty() {
+            // 空查询：保持标签页顺序取前 limit，无高亮
+            let more = self.open_editors.len() > limit;
+            let mut items = Vec::new();
+            for ed in self.open_editors.iter().take(limit) {
+                let abs = ed.path.clone();
+                let rel = rel_to_root(&abs, &self.root).unwrap_or(&abs).to_string();
+                let id = abs.clone();
+                // buffers 无行语义：table 定位 (abs, 0, 0)，open 走 open_editor
+                self.table.insert(id.clone(), (abs, 0, 0));
+                items.push(Item {
+                    id,
+                    path: rel,
+                    line: None,
+                    text: None,
+                    hl: Vec::new(),
+                    col: None,
+                    kind: None,
+                    tone: None,
+                    flag: buffers_flag(ed.dirty, ed.active),
+                });
+            }
+            (items, more)
+        } else {            // 有查询：相对路径作展示 / 打分键（与 files 一致，根外退回绝对路径）
+            let keys: Vec<String> = self
+                .open_editors
+                .iter()
+                .map(|ed| rel_to_root(&ed.path, &self.root).unwrap_or(&ed.path).to_string())
+                .collect();
+            let ranked = search::rank_strings(&keys, &self.q, limit);
+            let mut items = Vec::new();
+            for (idx, hl) in ranked.hits {
+                let ed = &self.open_editors[idx];
+                let abs = ed.path.clone();
+                let id = abs.clone();
+                self.table.insert(id.clone(), (abs, 0, 0));
+                items.push(Item {
+                    id,
+                    path: keys[idx].clone(),
+                    line: None,
+                    text: None,
+                    hl,
+                    col: None,
+                    kind: None,
+                    tone: None,
+                    flag: buffers_flag(ed.dirty, ed.active),
+                });
+            }
+            (items, ranked.more)
+        };
+        // 发 Results 前记录（resume 与模式往返恢复用）
+        self.last_results = Some((items.clone(), more, None));
+        vec![Outbound::Results { seq: self.seq, mode: Mode::Buffers, items, more, note: None }]
     }
 
-    /// lines 占位（骨架）：清空结果表回空 results；真实数据源（editor 快照）
-    /// 的行匹配在后续任务接入。
+    /// lines 主流程：数据源为编辑器快照全文拆行，候选下标即 0-based 行号，
+    /// 不调宿主。无快照报错并清表；空查询回空 results（页面显示引导语）；
+    /// 有查询 `rank_lines` 打分，col 取首个命中区间起点，超 50000 行带 note。
     fn compute_lines(&mut self) -> Vec<Outbound> {
+        let Some(snap) = self.editor.as_ref() else {
+            // 无焦点编辑器快照：报错并清空结果表（迟到 cursor 不得用旧表出预览）
+            self.table.clear();
+            return vec![Outbound::Error { msg: "需要先聚焦一个编辑器".into() }];
+        };
+        // 快照字段先拷出（后续要改 table / last_results）
+        let text = snap.text.clone();
+        let abs = snap.path.clone();
+        let rel = snap.rel.clone();
+        if self.q.is_empty() {
+            // 空查询：清表回空 results
+            self.table.clear();
+            self.last_results = Some((Vec::new(), false, None));
+            return vec![Outbound::Results { seq: self.seq, mode: Mode::Lines, items: Vec::new(), more: false, note: None }];
+        }
+        let lines = split_lines(&text);
+        let (ranked, truncated) = search::rank_lines(&lines, &self.q, self.settings.max_results as usize);
+        let more = ranked.more;
+        // 截断提示文案与 search::RANK_LINES_CAP 同源
+        let note = truncated.then(|| format!("文件过大，仅搜索前 {} 行", search::RANK_LINES_CAP));
         self.table.clear();
-        vec![Outbound::Results { seq: self.seq, mode: self.mode, items: vec![], more: false, note: None }]
+        let mut items = Vec::new();
+        for (idx, hl) in ranked.hits {
+            let line = idx as u32;
+            // col = 首个命中区间的起点（打开时定位到第一处命中）
+            let col = hl.first().map_or(0, |(s, _)| *s);
+            let id = format!("{abs}:{line}");
+            self.table.insert(id.clone(), (abs.clone(), line, col));
+            items.push(Item {
+                id,
+                path: rel.clone(),
+                line: Some(line),
+                text: Some(lines[idx].clone()),
+                hl,
+                col: Some(col),
+                kind: None,
+                tone: None,
+                flag: None,
+            });
+        }
+        // 发 Results 前记录（resume 与实时预览的活动行 hl 都从这里取）
+        self.last_results = Some((items.clone(), more, note.clone()));
+        vec![Outbound::Results { seq: self.seq, mode: Mode::Lines, items, more, note }]
     }
 
-    /// diagnostics 占位（骨架）：清空结果表回空 results；真实数据源
-    /// （扁平化诊断）的过滤打分在后续任务接入。
+    /// diagnostics 主流程：数据源为建会话时扁平化并排序的 `problems`，
+    /// 不调宿主。空查询：全部按序取前 max_results；有查询：每条候选拼
+    /// haystack = `message + " " + rel_path` 打分，hl 只保留落在 message
+    /// 范围内（end ≤ message 的 UTF-16 长度）的区间。
     fn compute_diagnostics(&mut self) -> Vec<Outbound> {
+        let limit = self.settings.max_results as usize;
+        if self.q.is_empty() {
+            // 空查询：全部按 flatten 序取前 limit，无高亮
+            self.table.clear();
+            let more = self.problems.len() > limit;
+            let mut items = Vec::new();
+            for p in self.problems.iter().take(limit) {
+                let id = format!("{}:{}:{}", p.path, p.line, p.col);
+                self.table.insert(id.clone(), (p.path.clone(), p.line, p.col));
+                let (tone, flag) = diag_tone_flag(p.severity);
+                items.push(Item {
+                    id,
+                    path: rel_to_root(&p.path, &self.root).unwrap_or(&p.path).to_string(),
+                    line: Some(p.line),
+                    text: Some(p.message.clone()),
+                    hl: Vec::new(),
+                    col: Some(p.col),
+                    kind: None,
+                    tone,
+                    flag: Some(flag.into()),
+                });
+            }
+            self.last_results = Some((items.clone(), more, None));
+            return vec![Outbound::Results { seq: self.seq, mode: Mode::Diagnostics, items, more, note: None }];
+        }
+        // 有查询：拼 haystack 打分（message + 相对路径都参与匹配，Telescope 语义），
+        // 再把命中下标映射回候选项
+        let haystacks: Vec<String> = self
+            .problems
+            .iter()
+            .map(|p| {
+                let rel = rel_to_root(&p.path, &self.root).unwrap_or(&p.path);
+                format!("{} {rel}", p.message)
+            })
+            .collect();
+        let ranked = search::rank_strings(&haystacks, &self.q, limit);
+        let more = ranked.more;
         self.table.clear();
-        vec![Outbound::Results { seq: self.seq, mode: self.mode, items: vec![], more: false, note: None }]
+        let mut items = Vec::new();
+        for (idx, hl) in ranked.hits {
+            let p = &self.problems[idx];
+            // hl 只保留消息范围内的区间：路径部分（及分隔空格）命中的区间
+            // 换算后必然越过 message 的 UTF-16 长度，直接滤掉
+            let msg_units = p.message.chars().map(char::len_utf16).sum::<usize>() as u32;
+            let hl: Vec<(u32, u32)> = hl.into_iter().filter(|&(_, end)| end <= msg_units).collect();
+            let id = format!("{}:{}:{}", p.path, p.line, p.col);
+            self.table.insert(id.clone(), (p.path.clone(), p.line, p.col));
+            let (tone, flag) = diag_tone_flag(p.severity);
+            items.push(Item {
+                id,
+                path: rel_to_root(&p.path, &self.root).unwrap_or(&p.path).to_string(),
+                line: Some(p.line),
+                text: Some(p.message.clone()),
+                hl,
+                col: Some(p.col),
+                kind: None,
+                tone,
+                flag: Some(flag.into()),
+            });
+        }
+        // 发 Results 前记录（resume 与模式往返恢复用）
+        self.last_results = Some((items.clone(), more, None));
+        vec![Outbound::Results { seq: self.seq, mode: Mode::Diagnostics, items, more, note: None }]
     }
 
-    /// symbols 占位（骨架）：清空结果表回空 results；真实数据源（宿主
-    /// `Project::symbols`）的查询在后续任务接入——签名带 bridge 但本任务不调用。
-    fn compute_symbols(&mut self, _bridge: &dyn HostBridge) -> Vec<Outbound> {
-        self.table.clear();
-        vec![Outbound::Results { seq: self.seq, mode: self.mode, items: vec![], more: false, note: None }]
+    /// symbols 主流程：空查询清表回空 results（不调宿主）；有查询调宿主
+    /// `symbols(q, 500)`，出站顺序 Busy(true) → Results → Busy(false)，错误
+    /// 分类与文案与 compute_grep 一致。hl 对单元素 `[name]` 打分取命中区间
+    /// （宿主的模糊规则与 nucleo 不同时可能无命中 → hl 置空）。
+    fn compute_symbols(&mut self, bridge: &dyn HostBridge) -> Vec<Outbound> {
+        if self.q.is_empty() {
+            // 空查询：清表回空 results，不调宿主
+            self.table.clear();
+            self.last_results = Some((Vec::new(), false, None));
+            return vec![Outbound::Results { seq: self.seq, mode: Mode::Symbols, items: Vec::new(), more: false, note: None }];
+        }
+        let mut out = vec![Outbound::Busy { on: true }];
+        match bridge.symbols(&self.q, 500) {
+            Err(e) => {
+                // 宿主失败：结果表清空，只收转圈后按错误类别发文案（与 grep 同文案）
+                self.table.clear();
+                out.push(Outbound::Busy { on: false });
+                match e {
+                    // 用户主动取消（弹窗切换 / 新查询打断）：不是故障，不报错
+                    Error::Cancelled => {}
+                    // 未授权：给出可操作的中文指引
+                    Error::Denied(_) => {
+                        out.push(Outbound::Error {
+                            msg: "需要在 Settings › Plugins 授权 project.read".into(),
+                        });
+                    }
+                    other => {
+                        out.push(Outbound::Error { msg: format!("搜索失败：{other}（请细化关键词）") })
+                    }
+                }
+                out
+            }
+            Ok(symbols) => {
+                let limit = self.settings.max_results as usize;
+                let more = symbols.len() > limit;
+                self.table.clear();
+                let mut items = Vec::new();
+                for sym in symbols.iter().take(limit) {
+                    let abs = sym.location.path.clone();
+                    let line = sym.location.range.start.line;
+                    let col = sym.location.range.start.character;
+                    let id = format!("{abs}:{line}:{col}");
+                    // hl 对单元素 [name] 打分：宿主的模糊规则与 nucleo 不同时
+                    // 可能无命中 → 空区间（不高亮）
+                    let hl = search::rank_strings(std::slice::from_ref(&sym.name), &self.q, 1)
+                        .hits
+                        .pop()
+                        .map(|(_, hl)| hl)
+                        .unwrap_or_default();
+                    self.table.insert(id.clone(), (abs, line, col));
+                    items.push(Item {
+                        id,
+                        path: rel_to_root(&sym.location.path, &self.root)
+                            .unwrap_or(&sym.location.path)
+                            .to_string(),
+                        line: Some(line),
+                        text: Some(sym.name.clone()),
+                        hl,
+                        col: Some(col),
+                        kind: Some(sym.kind.clone()),
+                        tone: None,
+                        flag: None,
+                    });
+                }
+                // 发 Results 前记录（resume 与模式往返恢复用）
+                self.last_results = Some((items.clone(), more, None));
+                out.push(Outbound::Results { seq: self.seq, mode: Mode::Symbols, items, more, note: None });
+                // 走过宿主调用：结果之后收掉转圈
+                out.push(Outbound::Busy { on: false });
+                out
+            }
+        }
+    }
+
+    /// 把当前查询记入本模式的历史（q 非空且列表有变化时回写 storage；
+    /// save 失败静默）。open 成功与弹窗关闭（lib.rs）两处调用。
+    pub fn record_history(&mut self, bridge: &dyn HostBridge) {
+        if !self.q.is_empty() && crate::history::push(&mut self.history, &self.q) {
+            crate::history::save(bridge, self.mode, &self.history);
+        }
+    }
+
+    /// 标记本次 init 为 resume：`initial_messages` 将恢复上次的查询、结果与
+    /// 活动行（lib.rs 的 resume 命令在恢复会话后调用）。
+    pub fn set_resuming(&mut self) {
+        self.resuming = true;
+    }
+}
+
+/// buffers 结果行的 flag：脏缓冲 `●`、活动编辑器 `当前`，两者都有 `● 当前`。
+fn buffers_flag(dirty: bool, active: bool) -> Option<String> {
+    match (dirty, active) {
+        (true, true) => Some("● 当前".into()),
+        (true, false) => Some("●".into()),
+        (false, true) => Some("当前".into()),
+        (false, false) => None,
+    }
+}
+
+/// severity → (页面语气标签, 结果行前缀标记)：error ✖ / warning ⚠ /
+/// info ℹ / hint ⚑。
+fn diag_tone_flag(severity: openidea_plugin::Severity) -> (Option<crate::proto::Tone>, &'static str) {
+    match severity {
+        openidea_plugin::Severity::Error => (Some(crate::proto::Tone::Error), "✖"),
+        openidea_plugin::Severity::Warning => (Some(crate::proto::Tone::Warning), "⚠"),
+        openidea_plugin::Severity::Info => (Some(crate::proto::Tone::Info), "ℹ"),
+        openidea_plugin::Severity::Hint => (Some(crate::proto::Tone::Hint), "⚑"),
     }
 }
 
@@ -650,10 +1031,18 @@ mod tests {
         search_calls: std::cell::RefCell<u32>,
         queries: std::cell::RefCell<Vec<(String, bool)>>,
         limits: std::cell::RefCell<Vec<u32>>,
+        /// search_text 每次收到的 whole_word：整词下推断言用。
+        whole_words: std::cell::RefCell<Vec<bool>>,
         open_calls: std::cell::RefCell<Vec<(String, u32, u32)>>,
         open_editor_calls: std::cell::RefCell<Vec<(String, bool)>>,
         symbols: std::cell::RefCell<Option<Vec<openidea_plugin::SymbolInfo>>>,
+        /// symbols 调用注入错误（错误分类测试）；优先于注入结果。
+        symbols_err: Option<Error>,
+        /// symbols 每次调用的 (query, limit)：symbols 模式宿主调用计数 / 参数断言。
+        symbol_calls: std::cell::RefCell<Vec<(String, u32)>>,
         documents: std::cell::RefCell<HashMap<String, openidea_plugin::Document>>,
+        /// document 调用计数：实时预览同版本复用（不再调宿主）断言。
+        document_calls: std::cell::RefCell<u32>,
     }
 
     impl FakeBridge {
@@ -667,10 +1056,14 @@ mod tests {
                 search_calls: std::cell::RefCell::new(0),
                 queries: std::cell::RefCell::new(Vec::new()),
                 limits: std::cell::RefCell::new(Vec::new()),
+                whole_words: std::cell::RefCell::new(Vec::new()),
                 open_calls: std::cell::RefCell::new(Vec::new()),
                 open_editor_calls: std::cell::RefCell::new(Vec::new()),
                 symbols: std::cell::RefCell::new(None),
+                symbols_err: None,
+                symbol_calls: std::cell::RefCell::new(Vec::new()),
                 documents: std::cell::RefCell::new(HashMap::new()),
+                document_calls: std::cell::RefCell::new(0),
             }
         }
 
@@ -730,6 +1123,7 @@ mod tests {
             *self.search_calls.borrow_mut() += 1;
             self.queries.borrow_mut().push((query.pattern.clone(), query.regex));
             self.limits.borrow_mut().push(limit);
+            self.whole_words.borrow_mut().push(query.whole_word);
             if let Some(e) = &self.search_err {
                 return Err(e.clone());
             }
@@ -765,8 +1159,12 @@ mod tests {
         fn problems(&self, _path: Option<&str>) -> Result<Vec<openidea_plugin::FileProblems>, Error> {
             Err(Error::NotFound("mock".into()))
         }
-        fn symbols(&self, _query: &str, _limit: u32) -> Result<Vec<openidea_plugin::SymbolInfo>, Error> {
-            // 未注入 → NotFound("mock")；注入后原样返回
+        fn symbols(&self, query: &str, limit: u32) -> Result<Vec<openidea_plugin::SymbolInfo>, Error> {
+            // 记录 (query, limit) 供调用参数断言；注入错误优先；未注入 → NotFound("mock")
+            self.symbol_calls.borrow_mut().push((query.to_string(), limit));
+            if let Some(e) = &self.symbols_err {
+                return Err(e.clone());
+            }
             self.symbols.borrow().clone().ok_or_else(|| Error::NotFound("mock".into()))
         }
         fn open_editor(&self, path: &str, selection: Option<openidea_plugin::Range>) -> Result<(), Error> {
@@ -775,6 +1173,8 @@ mod tests {
             Ok(())
         }
         fn document(&self, path: &str) -> Result<openidea_plugin::Document, Error> {
+            // 计数供实时预览的同版本复用断言（同路径同版本第二次 cursor 不调宿主）
+            *self.document_calls.borrow_mut() += 1;
             self.documents.borrow().get(path).cloned().ok_or_else(|| Error::NotFound("mock".into()))
         }
     }
@@ -1301,7 +1701,8 @@ mod tests {
 
     #[test]
     fn new_modes_route_mode_and_hidden_to_empty() {
-        // 四个新模式下发 Mode / Hidden：出站为空（占位骨架期不重算不出站）
+        // 四个新模式下发 Mode / Hidden：出站为空（新模式是独立入口，Tab 不可达——
+        // 修正 2：仅 grep ↔ files 互切才重算，新模式收到切换不改模式不出站）
         let bridge = FakeBridge::new(TextSearch::default());
         for mode in [Mode::Buffers, Mode::Lines, Mode::Diagnostics, Mode::Symbols] {
             let mut session = extra_session(mode);
@@ -1310,20 +1711,19 @@ mod tests {
             assert!(out.is_empty(), "mode={mode:?} 切模式不出站，实际 {out:?}");
             let out = session.handle(Inbound::Hidden { on: true }, &bridge);
             assert!(out.is_empty(), "mode={mode:?} hidden 不出站，实际 {out:?}");
-            // 切回 grep 仍走原逻辑（空查询 → 空 results）
+            // 切到 grep 同样被拒绝：模式不变、出站为空
             let out = session.handle(Inbound::Mode { mode: Mode::Grep }, &bridge);
-            assert!(
-                matches!(out.as_slice(), [Outbound::Results { .. }]),
-                "切回 grep 空查询发空 results，实际 {out:?}"
-            );
+            assert!(out.is_empty(), "mode={mode:?} 切 grep 不出站，实际 {out:?}");
+            assert_eq!(session.mode, mode, "新模式收到切换不改模式");
         }
     }
 
     #[test]
     fn new_modes_answer_query_with_empty_results() {
-        // 四个新模式的 query：占位清表回空 results
+        // Buffers / Diagnostics 的 query：候选为空时回空 results（Lines 无快照
+        // 报 error、Symbols 未注入报 error，见各自专门用例）
         let bridge = FakeBridge::new(TextSearch::default());
-        for mode in [Mode::Buffers, Mode::Lines, Mode::Diagnostics, Mode::Symbols] {
+        for mode in [Mode::Buffers, Mode::Diagnostics] {
             let mut session = extra_session(mode);
             let out = session.handle(Inbound::Query { q: "foo".into(), seq: 7 }, &bridge);
             let Some(Outbound::Results { seq, mode: rmode, items, more, note }) = out.first() else {
@@ -1331,6 +1731,8 @@ mod tests {
             };
             assert_eq!((*seq, *rmode, items.len(), *more, note.as_deref()), (7, mode, 0, false, None));
             assert!(session.table.is_empty());
+            // last_results 同步记录（resume 用）
+            assert_eq!(session.last_results, Some((Vec::new(), false, None)));
         }
     }
 
@@ -1368,5 +1770,689 @@ mod tests {
     /// 单点 caret（start == end）。
     fn caret_at(line: u32, character: u32) -> Range {
         Range::new(Position::new(line, character), Position::new(line, character))
+    }
+
+    // ---- Task 2：四个新模式真实逻辑 / whole_word / 实时预览 / 历史 / resume ----
+
+    use crate::proto::Tone;
+    use openidea_plugin::{OpenEditor, Severity};
+
+    /// 一条 OpenEditor（buffers 候选；language 不参与逻辑，固定空串）。
+    fn open_editor(path: &str, dirty: bool, active: bool) -> OpenEditor {
+        OpenEditor { path: path.into(), language: String::new(), dirty, active }
+    }
+
+    /// 一条扁平诊断（end_line 不参与逻辑，取起行）。
+    fn flat(path: &str, line: u32, col: u32, severity: Severity, msg: &str) -> crate::problems::FlatProblem {
+        crate::problems::FlatProblem {
+            path: path.into(),
+            line,
+            col,
+            end_line: line,
+            severity,
+            message: msg.into(),
+            source: "test".into(),
+        }
+    }
+
+    /// 一条 SymbolInfo（container 不参与 hl 逻辑，固定 None）。
+    fn symbol(name: &str, kind: &str, path: &str, line: u32, col: u32) -> openidea_plugin::SymbolInfo {
+        openidea_plugin::SymbolInfo {
+            name: name.into(),
+            kind: kind.into(),
+            container: None,
+            location: openidea_plugin::Location { path: path.into(), range: caret_at(line, col) },
+        }
+    }
+
+    /// 带打开编辑器列表的 buffers 会话。
+    fn buffers_session(editors: Vec<OpenEditor>) -> Session {
+        Session::new(
+            Mode::Buffers,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { open_editors: editors, ..SessionExtra::default() },
+        )
+    }
+
+    /// 带扁平诊断的 diagnostics 会话。
+    fn diag_session(problems: Vec<crate::problems::FlatProblem>) -> Session {
+        Session::new(
+            Mode::Diagnostics,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { problems, ..SessionExtra::default() },
+        )
+    }
+
+    /// 带编辑器快照的 lines 会话（快照固定 /project/a.rs，rel a.rs）。
+    fn lines_session(text: &str) -> Session {
+        Session::new(
+            Mode::Lines,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra {
+                editor: Some(crate::editor::EditorSnapshot {
+                    path: "/project/a.rs".into(),
+                    rel: "a.rs".into(),
+                    text: text.into(),
+                    caret: None,
+                    selection: None,
+                }),
+                ..SessionExtra::default()
+            },
+        )
+    }
+
+    // ---- buffers ----
+
+    #[test]
+    fn buffers_empty_query_keeps_tab_order_and_flags() {
+        // 空查询：按标签页顺序取候选；flag 四种组合；table (abs, 0, 0)
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = buffers_session(vec![
+            open_editor("/project/clean.rs", false, false),
+            open_editor("/project/dirty.rs", true, false),
+            open_editor("/project/active.rs", false, true),
+            open_editor("/project/both.rs", true, true),
+        ]);
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["clean.rs", "dirty.rs", "active.rs", "both.rs"], "空查询保持标签页顺序");
+        let flags: Vec<Option<&str>> = items.iter().map(|i| i.flag.as_deref()).collect();
+        assert_eq!(flags, vec![None, Some("●"), Some("当前"), Some("● 当前")], "flag 四种组合");
+        assert!(items.iter().all(|i| i.hl.is_empty()), "空查询无高亮");
+        assert!(!more);
+        assert_eq!(items[0].id, "/project/clean.rs", "id = 绝对路径");
+        assert_eq!(items[0].line, None);
+        assert_eq!(items[0].text, None);
+        assert_eq!(session.table.get("/project/both.rs"), Some(&("/project/both.rs".to_string(), 0, 0)));
+        assert_eq!(session.last_results.as_ref().map(|(i, m, _)| (i.len(), *m)), Some((4, false)));
+        // 超过 max_results：截断并置 more
+        let mut session = buffers_session(vec![
+            open_editor("/project/1.rs", false, false),
+            open_editor("/project/2.rs", false, false),
+            open_editor("/project/3.rs", false, false),
+        ]);
+        session.settings.max_results = 2;
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items.len(), 2, "截到 max_results");
+        assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), vec!["1.rs", "2.rs"], "截断保持标签页序");
+        assert!(more);
+    }
+
+    #[test]
+    fn buffers_fuzzy_query_hl_on_path() {
+        // 有查询：rank_strings 打分，hl 作用于路径；截断置 more
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = buffers_session(vec![
+            open_editor("/project/src/lib.rs", false, false),
+            open_editor("/project/srcx/lib.rs", false, false),
+        ]);
+        session.settings.max_results = 1;
+        let out = session.handle(Inbound::Query { q: "srclib".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items.len(), 1, "截到 max_results");
+        assert!(more, "命中 2 > limit 1");
+        assert_eq!(items[0].path, "src/lib.rs");
+        assert_eq!(items[0].id, "/project/src/lib.rs");
+        assert_eq!(
+            items[0].hl,
+            vec![(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)],
+            "hl 落在路径上（s r c 跳过 / 命中 l i b）"
+        );
+    }
+
+    #[test]
+    fn buffers_open_uses_open_editor_and_records_history() {
+        // Buffers 的 open：open_editor(abs, None)（不走 open_location）；成功后记 history.buffers
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = buffers_session(vec![open_editor("/project/a.rs", true, true)]);
+        session.handle(Inbound::Query { q: "a".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Open { id: "/project/a.rs".into() }, &bridge);
+        assert!(matches!(out.as_slice(), [Outbound::Opened]));
+        assert_eq!(
+            bridge.open_editor_calls.borrow().as_slice(),
+            &[("/project/a.rs".to_string(), false)],
+            "open_editor(abs, selection=None)"
+        );
+        assert!(bridge.open_calls.borrow().is_empty(), "buffers 不走 open_location");
+        let raw = bridge.get_storage("history.buffers").expect("Enter 成功后应写 history.buffers");
+        assert_eq!(crate::history::parse(Some(raw)), vec!["a".to_string()]);
+    }
+
+    // ---- lines ----
+
+    #[test]
+    fn lines_query_hl_col_order_and_table() {
+        // 命中行的 hl / col（首个命中起点）、同分行号升序、table 三元组
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = lines_session("fn main() {}\nlet foo = 1;\nfoo bar\nzzz\nfoo");
+        let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(!more);
+        assert_eq!(note.as_deref(), None, "未截断无 note");
+        let it = items.iter().find(|i| i.line == Some(1)).expect("行 1 应命中");
+        assert_eq!(it.text.as_deref(), Some("let foo = 1;"));
+        assert_eq!(it.hl, vec![(4, 5), (5, 6), (6, 7)], "nucleo hl 为逐字符单字符区间");
+        assert_eq!(it.col, Some(4), "col = 首个命中区间起点");
+        assert_eq!(it.id, "/project/a.rs:1");
+        assert_eq!(it.path, "a.rs");
+        assert_eq!(it.flag, None);
+        assert_eq!(it.kind, None);
+        assert_eq!(it.tone, None);
+        assert_eq!(session.table.get("/project/a.rs:1"), Some(&("/project/a.rs".to_string(), 1, 4)));
+        // 行 2 与行 4 同文本同分：行 2 在前（同分行号升序）
+        let pos2 = items.iter().position(|i| i.line == Some(2)).expect("行 2 应命中");
+        let pos4 = items.iter().position(|i| i.line == Some(4)).expect("行 4 应命中");
+        assert!(pos2 < pos4, "同分按行号升序，实际顺序 {items:?}");
+    }
+
+    #[test]
+    fn lines_empty_query_returns_empty_results() {
+        // 空查询：清 table 回空 Results（页面显示引导语）
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = lines_session("foo\nfoo");
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(items.is_empty());
+        assert!(!more);
+        assert_eq!(note.as_deref(), None);
+        assert!(session.table.is_empty(), "空查询清表");
+        assert_eq!(session.last_results, Some((Vec::new(), false, None)));
+    }
+
+    #[test]
+    fn lines_truncated_note_beyond_50k() {
+        // 超过 50000 行：note 文案；恰好 50000 行：无 note
+        let bridge = FakeBridge::new(TextSearch::default());
+        // "foo" + 50001 个 \n → split 后 50001 行（结尾换行不产生空行）
+        let text = format!("foo{}", "\n".repeat(50_001));
+        let mut session = lines_session(&text);
+        let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(note.as_deref(), Some("文件过大，仅搜索前 50000 行"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].line, Some(0));
+        // 恰好 50000 行：不截断
+        let text = format!("foo{}", "\n".repeat(50_000));
+        let mut session = lines_session(&text);
+        let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(note.as_deref(), None);
+    }
+
+    #[test]
+    fn lines_no_snapshot_errors_and_clears_table() {
+        // 无快照：报「需要先聚焦一个编辑器」并清表（迟到 cursor 不得用旧表）
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = extra_session(Mode::Lines);
+        session.table.insert("x".into(), ("/p/x".into(), 0, 0));
+        let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        assert_eq!(out.len(), 1);
+        assert!(
+            matches!(&out[0], Outbound::Error { msg } if msg.contains("需要先聚焦一个编辑器")),
+            "实际 {out:?}"
+        );
+        assert!(session.table.is_empty(), "错误路径清空结果表");
+    }
+
+    #[test]
+    fn lines_enter_opens_location() {
+        // Enter：open_location(path, line, col)（col = 首个命中起点）
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = lines_session("foo bar\nbaz");
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Open { id: "/project/a.rs:0".into() }, &bridge);
+        assert!(matches!(out.as_slice(), [Outbound::Opened]));
+        assert_eq!(bridge.open_calls.borrow().as_slice(), &[("/project/a.rs".to_string(), 0, 0)]);
+    }
+
+    // ---- diagnostics ----
+
+    #[test]
+    fn diagnostics_empty_query_lists_flattened_order() {
+        // 空查询：全部按 problems 顺序（flatten 已排序）；tone 与前缀四种；table 三元组
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = diag_session(vec![
+            flat("/project/b.rs", 5, 0, Severity::Error, "err"),
+            flat("/project/a.rs", 9, 2, Severity::Warning, "warn"),
+            flat("/project/a.rs", 3, 1, Severity::Info, "info"),
+            flat("/project/z.rs", 1, 0, Severity::Hint, "hint"),
+        ]);
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(
+            items.iter().map(|i| i.text.as_deref()).collect::<Vec<_>>(),
+            vec![Some("err"), Some("warn"), Some("info"), Some("hint")],
+            "顺序来自 problems"
+        );
+        let tones: Vec<Option<Tone>> = items.iter().map(|i| i.tone).collect();
+        assert_eq!(tones, vec![Some(Tone::Error), Some(Tone::Warning), Some(Tone::Info), Some(Tone::Hint)]);
+        let flags: Vec<Option<&str>> = items.iter().map(|i| i.flag.as_deref()).collect();
+        assert_eq!(flags, vec![Some("✖"), Some("⚠"), Some("ℹ"), Some("⚑")]);
+        assert!(items.iter().all(|i| i.hl.is_empty()), "空查询无高亮");
+        assert!(!more);
+        assert_eq!(items[0].id, "/project/b.rs:5:0");
+        assert_eq!(items[0].col, Some(0));
+        assert_eq!(items[0].path, "b.rs");
+        assert_eq!(session.table.get("/project/b.rs:5:0"), Some(&("/project/b.rs".to_string(), 5, 0)));
+    }
+
+    #[test]
+    fn diagnostics_query_hl_scope_tone_and_open() {
+        // 有查询：haystack = message + " " + rel；hl 只保留消息范围内；Enter 定位 (line, col)
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = diag_session(vec![
+            // "中文错误" UTF-16 长 4；"错" 命中消息（区间 (2,3)），"r" 命中路径（区间越界被滤）
+            flat("/project/e.rs", 2, 0, Severity::Error, "中文错误"),
+            // "unused var w.rs" 含子序列 rs（var 的 r + 路径的 s）：hl 全落在消息外被滤
+            flat("/project/w.rs", 7, 3, Severity::Warning, "unused var"),
+        ]);
+        let out = session.handle(Inbound::Query { q: "错r".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        let it = items.iter().find(|i| i.id == "/project/e.rs:2:0").expect("中文错误 应命中");
+        assert!(
+            it.hl.iter().all(|&(_, e)| e <= 4),
+            "hl 只保留 end <= 消息 UTF-16 长度的区间，实际 {:?}",
+            it.hl
+        );
+        assert_eq!(it.hl, vec![(2, 3)], "消息内的「错」保留，路径内的 r 被滤");
+        assert_eq!(it.tone, Some(Tone::Error));
+        assert_eq!(it.flag.as_deref(), Some("✖"));
+        assert_eq!(it.col, Some(0));
+        let out = session.handle(Inbound::Open { id: "/project/e.rs:2:0".into() }, &bridge);
+        assert!(matches!(out.as_slice(), [Outbound::Opened]));
+        assert_eq!(bridge.open_calls.borrow().as_slice(), &[("/project/e.rs".to_string(), 2, 0)]);
+        // 纯路径命中：hl 全部落在消息范围外 → 过滤为空
+        let out = session.handle(Inbound::Query { q: "rs".into(), seq: 2 }, &bridge);
+        let Some(Outbound::Results { items, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        let it = items.iter().find(|i| i.id == "/project/w.rs:7:3").expect("unused var 应命中");
+        assert_eq!(it.hl, Vec::new(), "路径区间的 hl 被过滤");
+        assert_eq!(it.tone, Some(Tone::Warning));
+        assert_eq!(it.flag.as_deref(), Some("⚠"));
+    }
+
+    // ---- symbols ----
+
+    #[test]
+    fn symbols_empty_query_skips_host() {
+        // 空查询：不调宿主，回空 results
+        let bridge =
+            FakeBridge::new(TextSearch::default()).with_symbols(vec![symbol("main", "function", "/project/a.rs", 0, 0)]);
+        let mut session = extra_session(Mode::Symbols);
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(items.is_empty());
+        assert!(!more);
+        assert_eq!(note.as_deref(), None);
+        assert!(bridge.symbol_calls.borrow().is_empty(), "空查询不调宿主");
+        assert!(session.table.is_empty());
+        assert_eq!(session.last_results, Some((Vec::new(), false, None)));
+    }
+
+    #[test]
+    fn symbols_query_hits_host_once_with_limit_500() {
+        // 有查询：恰调一次且 limit == 500；出站顺序 Busy(true) → Results → Busy(false)；
+        // kind 透传、hl 来自 name 匹配、Enter 定位
+        let bridge = FakeBridge::new(TextSearch::default()).with_symbols(vec![
+            symbol("main", "function", "/project/a.rs", 3, 0),
+            symbol("App", "class", "/project/b.rs", 7, 4),
+        ]);
+        let mut session = extra_session(Mode::Symbols);
+        let out = session.handle(Inbound::Query { q: "main".into(), seq: 1 }, &bridge);
+        assert_eq!(
+            bridge.symbol_calls.borrow().as_slice(),
+            &[("main".to_string(), 500)],
+            "调一次且 limit == 500"
+        );
+        assert_eq!(out.len(), 3, "Busy(true) → Results → Busy(false)，实际 {out:?}");
+        assert!(matches!(&out[0], Outbound::Busy { on: true }));
+        let Some(Outbound::Results { items, more, .. }) = out.iter().find(|m| matches!(m, Outbound::Results { .. }))
+        else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(matches!(out.last(), Some(Outbound::Busy { on: false })));
+        // 宿主负责过滤：注入的两条都回（FakeBridge 不过滤），客户端只加 hl；
+        // main 命中 hl 正常，App 对 "main" 无 nucleo 命中 → hl 为空（宿主模糊
+        // 规则与 nucleo 不同时的降级分支）
+        assert_eq!(items.len(), 2);
+        assert!(!more);
+        let main = items.iter().find(|i| i.text.as_deref() == Some("main")).unwrap();
+        let app = items.iter().find(|i| i.text.as_deref() == Some("App")).unwrap();
+        assert_eq!(main.id, "/project/a.rs:3:0");
+        assert_eq!(main.kind.as_deref(), Some("function"), "kind 透传");
+        assert_eq!(main.hl, vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(main.col, Some(0));
+        assert_eq!(main.path, "a.rs");
+        assert_eq!(app.hl, Vec::new(), "nucleo 对 name 无命中时 hl 置空");
+        assert_eq!(session.table.get("/project/a.rs:3:0"), Some(&("/project/a.rs".to_string(), 3, 0)));
+        // Enter 定位到 (line, col)
+        let out = session.handle(Inbound::Open { id: "/project/a.rs:3:0".into() }, &bridge);
+        assert!(matches!(out.as_slice(), [Outbound::Opened]));
+        assert_eq!(bridge.open_calls.borrow().as_slice(), &[("/project/a.rs".to_string(), 3, 0)]);
+        // last_results 记录了本次 results
+        assert_eq!(session.last_results.as_ref().map(|(i, _, _)| i.len()), Some(2));
+        // 条数超限：截到 max_results 并置 more
+        let bridge = FakeBridge::new(TextSearch::default()).with_symbols(vec![
+            symbol("main", "function", "/project/a.rs", 0, 0),
+            symbol("App", "class", "/project/b.rs", 1, 0),
+        ]);
+        let mut session = extra_session(Mode::Symbols);
+        session.settings.max_results = 1;
+        let out = session.handle(Inbound::Query { q: "a".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.iter().find(|m| matches!(m, Outbound::Results { .. }))
+        else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items.len(), 1, "截到 max_results");
+        assert!(more, "命中 2 > limit 1");
+    }
+
+    #[test]
+    fn symbols_error_classification_matches_grep() {
+        // 三类错误映射与 compute_grep 完全一致；出站先收转圈再发 error
+        // Cancelled：只收转圈，无 Error
+        let mut bridge = FakeBridge::new(TextSearch::default());
+        bridge.symbols_err = Some(Error::Cancelled);
+        let mut session = extra_session(Mode::Symbols);
+        let out = session.handle(Inbound::Query { q: "m".into(), seq: 1 }, &bridge);
+        assert_eq!(out.len(), 2, "Busy(true) Busy(false)，实际 {out:?}");
+        assert!(matches!(&out[0], Outbound::Busy { on: true }));
+        assert!(matches!(&out[1], Outbound::Busy { on: false }));
+        assert!(!out.iter().any(|m| matches!(m, Outbound::Error { .. })), "Cancelled 不报错");
+        assert!(session.table.is_empty(), "错误路径清空结果表");
+        // Denied：授权指引
+        let mut bridge = FakeBridge::new(TextSearch::default());
+        bridge.symbols_err = Some(Error::Denied("project.read".into()));
+        let mut session = extra_session(Mode::Symbols);
+        let out = session.handle(Inbound::Query { q: "m".into(), seq: 1 }, &bridge);
+        assert!(
+            out.iter().any(|m| matches!(&m, Outbound::Error { msg } if msg.contains("授权 project.read"))),
+            "Denied 应提示授权，实际 {out:?}"
+        );
+        assert!(session.table.is_empty());
+        // 其他：搜索失败 + 原始原因 + 细化关键词
+        let mut bridge = FakeBridge::new(TextSearch::default());
+        bridge.symbols_err = Some(Error::Failed("boom".into()));
+        let mut session = extra_session(Mode::Symbols);
+        let out = session.handle(Inbound::Query { q: "m".into(), seq: 1 }, &bridge);
+        assert!(
+            out.iter().any(|m| matches!(&m, Outbound::Error { msg }
+                if msg.contains("搜索失败") && msg.contains("boom") && msg.contains("（请细化关键词）"))),
+            "实际 {out:?}"
+        );
+        assert!(session.table.is_empty());
+    }
+
+    // ---- whole_word ----
+
+    #[test]
+    fn grep_whole_word_pushes_to_host_and_local_regex() {
+        // 整词：TextQuery.whole_word 透传宿主；本地正则对词内前缀不高亮、独立词高亮
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
+        let search = TextSearch {
+            matches: vec![text_match("/project/a.rs", 0, "foobar"), text_match("/project/a.rs", 1, "foo bar")],
+            limit_hit: false,
+        };
+        let bridge = FakeBridge::new(search);
+        let mut session = grep_session(&bridge);
+        session.whole_word = true;
+        let out = session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        assert_eq!(bridge.whole_words.borrow().as_slice(), &[true], "TextQuery.whole_word 透传宿主");
+        let Some(Outbound::Results { items, .. }) = out.iter().find(|m| matches!(m, Outbound::Results { .. }))
+        else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        let foobar = items.iter().find(|i| i.line == Some(0)).unwrap();
+        let foo_bar = items.iter().find(|i| i.line == Some(1)).unwrap();
+        assert_eq!(foobar.hl, Vec::new(), "整词下 foobar 内的 foo 不高亮");
+        assert_eq!(foo_bar.hl, vec![(0, 3)], "独立词 foo 高亮");
+    }
+
+    #[test]
+    fn grep_cache_key_distinguishes_whole_word() {
+        // 缓存键含 whole_word：同 q 切开关后重调宿主，不误用旧缓存
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        assert_eq!(*bridge.search_calls.borrow(), 1);
+        session.whole_word = true;
+        session.handle(Inbound::Query { q: "foo".into(), seq: 2 }, &bridge);
+        assert_eq!(*bridge.search_calls.borrow(), 2, "开关变化不得命中旧缓存");
+        session.handle(Inbound::Query { q: "foo".into(), seq: 3 }, &bridge);
+        assert_eq!(*bridge.search_calls.borrow(), 2, "同 q 同开关走缓存");
+    }
+
+    // ---- 实时预览 ----
+
+    #[test]
+    fn cursor_uses_live_document_and_reuses_same_version() {
+        // document 有该文件：预览来自 document（实时内容）而非 read_file；
+        // 同路径第二次 cursor 复用 live_lines，不再调宿主
+        let _mock = mock_host(); // 耗时日志走 host::log，需要 mock
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge = FakeBridge::new(search)
+            .with_file("/project/a.rs", "disk content")
+            .with_document("a.rs", Document { version: 7, text: "doc line foo\n".into() });
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        let Some(Outbound::Preview { lines, .. }) = out.first() else {
+            panic!("应发 preview，实际 {out:?}");
+        };
+        assert_eq!(lines.as_slice(), &["doc line foo".to_string()], "预览来自 document 而非 read_file");
+        assert_eq!(*bridge.document_calls.borrow(), 1);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        assert!(matches!(out.first(), Some(Outbound::Preview { .. })), "二次 cursor 仍出预览");
+        assert_eq!(*bridge.document_calls.borrow(), 1, "同路径复用 live_lines，不调宿主");
+    }
+
+    #[test]
+    fn cursor_document_with_nul_reports_binary() {
+        // document 来源同样保留 NUL → 二进制检查
+        let _mock = mock_host();
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge =
+            FakeBridge::new(search).with_document("a.rs", Document { version: 1, text: "a\0b".into() });
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        assert!(matches!(&out[0], Outbound::PreviewError { msg, .. } if msg.contains("二进制")));
+    }
+
+    #[test]
+    fn cursor_falls_back_to_read_file_without_document() {
+        // document 未命中：回落 stat + read_file（现有预览缓存路径）
+        let _mock = mock_host();
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge = FakeBridge::new(search).with_file("/project/a.rs", "disk foo line\n");
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        let Some(Outbound::Preview { lines, .. }) = out.first() else {
+            panic!("应发 preview，实际 {out:?}");
+        };
+        assert_eq!(lines.as_slice(), &["disk foo line".to_string()], "回落 read_file");
+        assert_eq!(*bridge.document_calls.borrow(), 1, "document 被尝试过一次");
+    }
+
+    #[test]
+    fn buffers_preview_centers_first_line() {
+        // buffers 模式预览居中第 0 行（看文件头）
+        let _mock = mock_host();
+        let bridge = FakeBridge::new(TextSearch::default()).with_file("/project/a.rs", "l0\nl1\nl2");
+        let mut session = buffers_session(vec![open_editor("/project/a.rs", false, false)]);
+        // 先查询一次填充结果表（cursor 的 id 查表而来）
+        session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs".into() }, &bridge);
+        let Some(Outbound::Preview { line, lines, .. }) = out.first() else {
+            panic!("应发 preview，实际 {out:?}");
+        };
+        assert_eq!(*line, 0, "buffers 模式居中第 0 行");
+        assert_eq!(lines.as_slice(), &["l0".to_string(), "l1".to_string(), "l2".to_string()]);
+    }
+
+    // ---- 历史 ----
+
+    #[test]
+    fn history_open_and_close_record_per_mode() {
+        // open 与 record_history（模拟 closed）各记一条；同查询不重复；按模式分键
+        let _mock = mock_host();
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge = FakeBridge::new(search).with_file("/project/a.rs", "foo");
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        // open 成功记一条
+        session.handle(Inbound::Open { id: "/project/a.rs:0".into() }, &bridge);
+        assert_eq!(
+            crate::history::parse(bridge.get_storage("history.grep")),
+            vec!["foo".to_string()],
+            "open 成功后记入 history.grep"
+        );
+        // 模拟 closed：同 q 不重复
+        session.record_history(&bridge);
+        assert_eq!(
+            crate::history::parse(bridge.get_storage("history.grep")),
+            vec!["foo".to_string()],
+            "同查询不重复"
+        );
+        // 换查询再记
+        session.handle(Inbound::Query { q: "bar".into(), seq: 2 }, &bridge);
+        session.record_history(&bridge);
+        assert_eq!(
+            crate::history::parse(bridge.get_storage("history.grep")),
+            vec!["foo".to_string(), "bar".to_string()]
+        );
+        // 按模式分键：buffers 会话写 history.buffers，不污染 history.grep
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = buffers_session(vec![open_editor("/project/b.rs", false, false)]);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 1 }, &bridge);
+        session.record_history(&bridge);
+        assert_eq!(
+            crate::history::parse(bridge.get_storage("history.buffers")),
+            vec!["foo".to_string()],
+            "buffers 模式分键 history.buffers"
+        );
+        assert_eq!(bridge.get_storage("history.grep"), None, "模式分键互不污染");
+    }
+
+    // ---- resume / init ----
+
+    #[test]
+    fn resume_replays_last_results_without_host_call() {
+        // resume：init(resume=true, q, active=下标) + 上次 results；不调宿主不重算
+        let _mock = mock_host();
+        let search = TextSearch { matches: vec![text_match("/project/a.rs", 0, "foo")], limit_hit: false };
+        let bridge = FakeBridge::new(search).with_file("/project/a.rs", "foo");
+        let mut session = grep_session(&bridge);
+        session.handle(Inbound::Query { q: "foo".into(), seq: 3 }, &bridge);
+        session.handle(Inbound::Cursor { id: "/project/a.rs:0".into() }, &bridge);
+        assert_eq!(session.active_id.as_deref(), Some("/project/a.rs:0"));
+        // open 成功记入历史（resume 的 init.history 应带上）
+        session.handle(Inbound::Open { id: "/project/a.rs:0".into() }, &bridge);
+        session.set_resuming();
+        let calls_before = *bridge.search_calls.borrow();
+        let out = session.initial_messages(&bridge);
+        assert_eq!(out.len(), 2, "init + results，实际 {out:?}");
+        let Some(Outbound::Init { resume, q, active, history, .. }) = out.first() else {
+            panic!("应有 init，实际 {out:?}");
+        };
+        assert!(*resume);
+        assert_eq!(q.as_deref(), Some("foo"), "恢复上次查询");
+        assert_eq!(*active, Some(0), "active_id 在 last_results 里的下标");
+        assert_eq!(history.as_slice(), &["foo".to_string()], "open 时已记历史");
+        let Some(Outbound::Results { seq, items, more, note, .. }) = out.last() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(*seq, 3, "resume 用会话当前 seq");
+        let (expected_items, expected_more, expected_note) = session.last_results.clone().unwrap();
+        assert_eq!((items.clone(), *more, note.clone()), (expected_items, expected_more, expected_note));
+        assert_eq!(*bridge.search_calls.borrow(), calls_before, "resume 不调宿主");
+        // active_id 不在结果里时 active 为 None
+        session.active_id = Some("gone".into());
+        let out = session.initial_messages(&bridge);
+        let Some(Outbound::Init { active, .. }) = out.first() else {
+            panic!("应有 init，实际 {out:?}");
+        };
+        assert_eq!(*active, None, "找不到 active_id 时 active 为 None");
+    }
+
+    #[test]
+    fn resume_skips_init_error() {
+        // resume 路径不发 init_error、不重算：只有 Init + Results
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = Session::new(
+            Mode::Grep,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { init_error: Some("编辑器读取失败：boom".into()), ..SessionExtra::default() },
+        );
+        session.last_results = Some((Vec::new(), false, None));
+        session.set_resuming();
+        let out = session.initial_messages(&bridge);
+        assert_eq!(out.len(), 2, "resume 不发 init_error，实际 {out:?}");
+        assert!(matches!(out.first(), Some(Outbound::Init { resume: true, .. })));
+        assert!(matches!(out.last(), Some(Outbound::Results { .. })));
+    }
+
+    #[test]
+    fn init_error_suppresses_first_results() {
+        // 修正 1：普通路径 init_error 有值时只发 Init + Error——空 results 会用
+        // 「无匹配」盖掉错误，故 buffers / files / diagnostics 的首批一并抑制
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = Session::new(
+            Mode::Buffers,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { init_error: Some("boom".into()), ..SessionExtra::default() },
+        );
+        assert_eq!(init_shapes(&mut session, &bridge), vec!["init", "error"], "buffers 首批 results 被抑制");
+    }
+
+    #[test]
+    fn mode_switch_between_new_modes_is_ignored() {
+        // 修正 2：buffers 收到 Mode{Grep} —— 不切模式、不出站、不调宿主
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = buffers_session(vec![open_editor("/project/a.rs", false, false)]);
+        let out = session.handle(Inbound::Mode { mode: Mode::Grep }, &bridge);
+        assert!(out.is_empty(), "实际 {out:?}");
+        assert_eq!(session.mode, Mode::Buffers, "模式不变");
+        assert_eq!(*bridge.search_calls.borrow(), 0, "不重算不调宿主");
     }
 }

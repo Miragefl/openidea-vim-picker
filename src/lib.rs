@@ -14,7 +14,7 @@ pub mod session;
 pub mod settings;
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, LogLevel, Plugin, Range, host, register_plugin};
+use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin};
 
 use proto::{Inbound, Mode, Outbound};
 use session::{HostBridge, Session, SessionExtra, FIND_LIMIT};
@@ -28,6 +28,9 @@ const DIALOG_ID: &str = "picker";
 pub struct VimPicker {
     /// 当前弹窗会话（`None`：弹窗未打开或已关闭）。
     session: Option<Session>,
+    /// 上一次关闭的会话（resume 命令的恢复源）：closed 时从 `session` 挪入并
+    /// 记一次历史；再次 resume 后取走（`None`：无可恢复会话）。
+    last_session: Option<Session>,
 }
 
 /// 真实宿主桥：全部走 `openidea_plugin::host`（`cargo test` 下即 MockHost）。
@@ -93,12 +96,18 @@ impl HostBridge for RealHost {
 }
 
 impl VimPicker {
-    /// 命令入口（grep / files）：无项目报错；有项目时载入设置、取文件列表、
-    /// 建会话并打开弹窗。
-    /// - `id`: 命令 id，`grep` 或 `files`
+    /// 命令入口（grep / files / resume）：无项目报错（resume 除外——会话里
+    /// 已有 root，不要求当前有项目）；有项目时载入设置、取文件列表、建会话
+    /// 并打开弹窗。
+    /// - `id`: 命令 id，`grep` / `files` / `resume`
     /// - `ctx`: 调用上下文（取当前项目）
     /// - 返回：`Ok(None)`（命令不向用户展示文本）或 `Err`
     fn open_picker(&mut self, id: &str, ctx: &Invocation) -> Result<Option<String>, Error> {
+        // resume 恢复上次会话（查询 / 结果 / 活动行原样重放）：不要求项目在开，
+        // 放在无项目检查之前
+        if id == "resume" {
+            return self.resume_last_session(ctx);
+        }
         let mode = match id {
             "grep" => Mode::Grep,
             "files" => Mode::Files,
@@ -115,6 +124,27 @@ impl VimPicker {
             // 弹窗已打开时再次运行命令（设计稿 §8）：宿主对已打开弹窗 reveal
             // 无效果、页面不会重发 ready —— 直接把 init + 首批 results post 给页面
             self.post_initial(session, Some(project))?;
+        } else {
+            self.session = Some(session);
+            host::reveal_view(DIALOG_ID)?;
+        }
+        Ok(None)
+    }
+
+    /// resume 命令：恢复上一次关闭的会话。无可恢复会话时发 Info 通知（通知
+    /// 失败静默，不影响命令结果）；弹窗仍开时直接 post init + results，否则
+    /// 接管为当前会话并 reveal（页面 ready 后走会话的 resume 路径）。
+    /// - `ctx`: 调用上下文（弹窗仍开时 post_initial 需要项目句柄读 storage）
+    fn resume_last_session(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let Some(mut session) = self.last_session.take() else {
+            host::notify(NotificationLevel::Info, "Vim Picker", "没有可恢复的会话");
+            return Ok(None);
+        };
+        // 标记 resume：init 将重放上次的查询、结果与活动行（不调宿主不重算）
+        session.set_resuming();
+        if self.session.is_some() {
+            // 弹窗已开：不 reveal，直接把 resume 的 init + results post 给页面
+            self.post_initial(session, ctx.project())?;
         } else {
             self.session = Some(session);
             host::reveal_view(DIALOG_ID)?;
@@ -198,9 +228,15 @@ impl Views for VimPicker {
         if view != DIALOG_ID {
             return Err(Error::NotFound(format!("view {view}")));
         }
-        // 弹窗关闭（Esc / 点外部 / dialog.close()）：整个会话作废
+        // 弹窗关闭（Esc / 点外部 / dialog.close()）：会话记一次历史后暂存为
+        // last_session（resume 命令的恢复源），当前会话清空
         if event.closed() {
-            self.session = None;
+            if let Some(mut session) = self.session.take() {
+                let bridge = RealHost { project: ctx.project() };
+                // storage 通道不需要项目句柄；保存失败静默（历史丢失不影响主流程）
+                session.record_history(&bridge);
+                self.last_session = Some(session);
+            }
             return Ok(());
         }
         let ViewEvent::Message(text) = event else {

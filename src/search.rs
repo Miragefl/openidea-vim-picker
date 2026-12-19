@@ -32,10 +32,16 @@ pub fn is_plain_literal(q: &str) -> bool {
 /// - 字面量：`Regex::new(&regex::escape(q))`，宿主侧 `regex = false`
 /// - 否则按原样编译，宿主侧 `regex = true`（两种情况宿主语义一致：
 ///   `pattern = q` 原样传入）
+/// - `whole_word`: true 时本地正则包一层 `\b`（`\b` + 编译目标 + `\b`）：
+///   字面量仍经 `regex::escape`、正则仍按原样；[`Matcher::literal`] 保持
+///   原值——宿主侧的整词语义由 `TextQuery.whole_word` 承担，本地侧由边界
+///   正则承担，两侧一致
 /// - 返回：[`Matcher`]；非法正则报错（调用方发 `error`，不调宿主）
-pub fn build_matcher(q: &str, case_sensitive: bool) -> Result<Matcher, regex::Error> {
+pub fn build_matcher(q: &str, case_sensitive: bool, whole_word: bool) -> Result<Matcher, regex::Error> {
     let literal = is_plain_literal(q);
     let pattern = if literal { regex::escape(q) } else { q.to_string() };
+    // 整词匹配：正则单词边界包住原编译目标（字面量已 escape，\b 不会被转义）
+    let pattern = if whole_word { format!(r"\b{pattern}\b") } else { pattern };
     let regex = RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build()?;
     Ok(Matcher { regex, literal })
 }
@@ -149,10 +155,13 @@ fn is_subsequence(haystack: &str, needle: &str, fold_case: bool) -> bool {
     true
 }
 
+/// lines 模式的候选行数上限：超过则只打分前 [`RANK_LINES_CAP`] 行
+/// （大文件逐行 nucleo 打分太慢，页面附「仅搜索前 N 行」提示）。
+pub const RANK_LINES_CAP: usize = 50_000;
+
 /// files 模式打分排序（设计稿 §5.2）：
 /// - 先按 `show_hidden` 滤掉 dotfile（`filesExclude` 在建会话时已滤）
-/// - 空查询：按字母序取前 `limit`，无高亮
-/// - 非空查询：nucleo `fuzzy_indices` 打分，分数降序、同分字母序
+/// - 剩余候选按字母序排好后交给 [`rank_strings`]（打分 / 截断 / more 同核）
 /// - `candidates`: 项目相对路径候选（filesExclude 已滤）
 /// - `query`: 当前输入
 /// - `show_hidden`: 是否包含 dotfile 候选
@@ -160,20 +169,76 @@ fn is_subsequence(haystack: &str, needle: &str, fold_case: bool) -> bool {
 pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: usize) -> Ranked {
     // 记录 (原始下标, 相对路径)：dotfile 按 show_hidden 滤；返回下标始终指向
     // 原始 candidates，调用方据此取路径
-    let visible: Vec<(usize, &String)> =
+    let mut visible: Vec<(usize, &String)> =
         candidates.iter().enumerate().filter(|(_, c)| show_hidden || !is_hidden(c)).collect();
-    let total = visible.len();
-    if total == 0 {
+    if visible.is_empty() {
+        return Ranked { hits: Vec::new(), more: false };
+    }
+    // 候选先按字母序排好（稳定排序）：空查询按此序返回，非空查询同分并列也依赖它
+    visible.sort_by(|a, b| a.1.cmp(b.1));
+    // 打分键拷出（rank_strings 需要自有切片）；下标经 visible 映射回原始 candidates
+    let keys: Vec<String> = visible.iter().map(|(_, k)| (*k).clone()).collect();
+    let ranked = rank_strings(&keys, query, limit);
+    Ranked {
+        hits: ranked.hits.into_iter().map(|(j, hl)| (visible[j].0, hl)).collect(),
+        more: ranked.more,
+    }
+}
+
+/// 通用字符串候选打分排序（buffers / diagnostics / symbols 等模式共用，也是
+/// [`rank_files`] 的打分核心）：
+/// - 空查询：保持传入顺序取前 `limit`，无高亮（调用方传入前已排好序，或顺序
+///   本身有语义——buffers 的标签页序）
+/// - 非空查询：nucleo `fuzzy_indices` 打分，分数降序、同分按候选字母序
+/// - `more` = 命中数（空查询为候选总数）超过 `limit`
+pub fn rank_strings(candidates: &[String], query: &str, limit: usize) -> Ranked {
+    if candidates.is_empty() {
         return Ranked { hits: Vec::new(), more: false };
     }
     if query.is_empty() {
-        // 空查询：字母序取前 limit，hl 为空
-        let mut order: Vec<usize> = (0..total).collect();
-        order.sort_by(|a, b| visible[*a].1.cmp(visible[*b].1));
-        let hits = order.into_iter().take(limit).map(|j| (visible[j].0, Vec::new())).collect();
-        return Ranked { hits, more: total > limit };
+        // 空查询：传入顺序截断，hl 为空
+        let hits = (0..candidates.len().min(limit)).map(|i| (i, Vec::new())).collect();
+        return Ranked { hits, more: candidates.len() > limit };
     }
-    // 非空查询：逐候选模糊匹配；char 下标 → UTF-16 偏移区间。
+    let mut scored = score_candidates(candidates, query, true);
+    // 分数降序、同分按候选字母序；保留全部命中，截断在下方统一做
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| candidates[a.1].cmp(&candidates[b.1])));
+    let more = scored.len() > limit;
+    let hits = scored.into_iter().take(limit).map(|(_, j, hl)| (j, hl)).collect();
+    Ranked { hits, more }
+}
+
+/// lines 模式打分排序：候选下标即 0-based 行号。
+/// - 非空查询：nucleo 打分，分数降序、同分行号升序
+/// - 行数超过 [`RANK_LINES_CAP`] 时只打分前 50_000 行（下标即真实行号，尾部
+///   截断不影响命中下标的含义）
+/// - 返回：([`Ranked`], true = 候选被截断，调用方据此置页脚 note)
+pub fn rank_lines(lines: &[String], query: &str, limit: usize) -> (Ranked, bool) {
+    let truncated = lines.len() > RANK_LINES_CAP;
+    let scope = if truncated { &lines[..RANK_LINES_CAP] } else { lines };
+    if query.is_empty() {
+        // 空查询：行序截断（lines 模式空查询不走打分，此处为防御性支持）
+        let hits = (0..scope.len().min(limit)).map(|i| (i, Vec::new())).collect();
+        return (Ranked { hits, more: scope.len() > limit }, truncated);
+    }
+    let mut scored = score_candidates(scope, query, false);
+    // 分数降序、同分行号升序（行号即候选下标；与文件行号语义一致）
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let more = scored.len() > limit;
+    let hits = scored.into_iter().take(limit).map(|(_, j, hl)| (j, hl)).collect();
+    (Ranked { hits, more }, truncated)
+}
+
+/// 打分中间态：(nucleo 分数, 候选下标, hl)。
+type Scored = Vec<(u16, usize, Vec<(u32, u32)>)>;
+
+/// nucleo 打分核心（[`rank_strings`] / [`rank_lines`] 共用）：对每个候选做
+/// 子序列预检 + 模糊打分，返回按候选顺序的 `(score, 下标, hl)`；排序与截断
+/// 交给调用方。
+/// - `paths`: true 用 `match_paths` 配置（路径分隔符加分，files / buffers 的
+///   路径键）；false 用默认配置（行文本、消息等非路径文本）
+/// - `query`: 非空查询（空查询由调用方提前拦截）
+fn score_candidates(candidates: &[String], query: &str, paths: bool) -> Scored {
     // nucleo 0.3.1 崩溃规避（真机验收第二轮修正，IDE 日志 6 次 panic）：该版本
     // 在 Config::DEFAULT（ignore_case=true）下，含大写字母的 needle 遇「ASCII
     // 候选含该序列（大小写混合）」会触发 fuzzy_optimal.rs:37 的
@@ -181,10 +246,9 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
     // 会话丢失、页面假死。本地探针穷举证明：ignore_case=false（原样 needle）
     // 与「needle 全小写 + ignore_case=true」均 0 panic，故 fzf smart-case 在此
     // 自己实现：查询含大写 → needle 原样 + 大小写敏感；查询全小写 → 不敏感
-    // （needle 无大写，安全）。两种配置都带 match_paths() 的路径分隔加分，
-    // 打分 / 排序 / more 语义一致。Config 含私有字段，struct-update 语法不可
+    // （needle 无大写，安全）。Config 含私有字段，struct-update 语法不可
     // 用，用 mut + 赋值改写 ignore_case。
-    let mut cfg = Config::DEFAULT.match_paths();
+    let mut cfg = if paths { Config::DEFAULT.match_paths() } else { Config::DEFAULT };
     if query.chars().any(char::is_uppercase) {
         cfg.ignore_case = false;
     }
@@ -196,10 +260,8 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
     let mut hay_buf = Vec::new();
     let needle = Utf32Str::new(query, &mut needle_buf);
     let mut indices = Vec::new();
-    /// 打分中间态：(nucleo 分数, visible 下标, hl)。
-    type Scored = Vec<(u16, usize, Vec<(u32, u32)>)>;
     let mut scored: Scored = Vec::new();
-    for (j, (_, cand)) in visible.iter().enumerate() {
+    for (j, cand) in candidates.iter().enumerate() {
         // G1 预检（精确子序列，smart-case 规则与 nucleo ignore_case 一致：含
         // 大写敏感、全小写折叠）：预过滤放行但 setup 判定不匹配正是 nucleo
         // 0.3.1 prefilter panic 的触发条件，预检不通过直接跳过 nucleo（语义
@@ -225,11 +287,7 @@ pub fn rank_files(candidates: &[String], query: &str, show_hidden: bool, limit: 
             .collect();
         scored.push((score, j, hl));
     }
-    // 分数降序、同分按候选字母序；此处保留全部命中，截断交给调用方
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| visible[a.1].1.cmp(visible[b.1].1)));
-    let more = scored.len() > limit;
-    let hits = scored.into_iter().take(limit).map(|(_, j, hl)| (visible[j].0, hl)).collect();
-    Ranked { hits, more }
+    scored
 }
 
 #[cfg(test)]
@@ -278,29 +336,29 @@ mod tests {
     #[test]
     fn build_matcher_literal_escapes_and_flags() {
         // 字面量：literal == true，正则经 escape 后按原文匹配（元字符无特殊含义）
-        let m = build_matcher("foo", true).unwrap();
+        let m = build_matcher("foo", true, false).unwrap();
         assert!(m.literal);
         assert!(m.regex.is_match("abc foo abc"));
         assert!(!m.regex.is_match("abc f-o abc"));
         // 无元字符时 escape 是恒等，验证生成的模式与 escape 一致
         assert_eq!(m.regex.as_str(), regex::escape("foo"));
         // 大小写语义不变：不敏感命中小写、敏感不命中
-        let m = build_matcher("FOO", false).unwrap();
+        let m = build_matcher("FOO", false, false).unwrap();
         assert!(m.literal);
         assert!(m.regex.is_match("abc foo abc"));
-        let m = build_matcher("FOO", true).unwrap();
+        let m = build_matcher("FOO", true, false).unwrap();
         assert!(!m.regex.is_match("abc foo abc"));
     }
 
     #[test]
     fn build_matcher_regex_keeps_user_semantics() {
         // 含元字符：literal == false，按用户正则原意编译（a.b 匹配 axb）
-        let m = build_matcher("a.b", true).unwrap();
+        let m = build_matcher("a.b", true, false).unwrap();
         assert!(!m.literal);
         assert!(m.regex.is_match("axb"), "未 escape：. 应当任意字符");
         assert!(m.regex.is_match("a.b"), ". 也匹配字面点");
         // 非法正则报错（调用方发 error，不调宿主）
-        assert!(build_matcher("(", true).is_err());
+        assert!(build_matcher("(", true, false).is_err());
     }
 
     #[test]
@@ -332,11 +390,11 @@ mod tests {
     fn utf16_offsets_for_cjk_and_emoji() {
         // 中文各占 1 个 UTF-16 code unit：foo 在「中文foo中文」中为 [2,5)
         assert_eq!(byte_to_utf16("中文foo中文", 6), 2);
-        let re = build_matcher("foo", true).unwrap().regex;
+        let re = build_matcher("foo", true, false).unwrap().regex;
         assert_eq!(regex_hl(&re, "中文foo中文"), vec![(2, 5)]);
         // emoji 占 2 个 code unit：ab 在「😀ab」中为 [2,4)
         assert_eq!(byte_to_utf16("😀ab", 4), 2);
-        let re = build_matcher("ab", true).unwrap().regex;
+        let re = build_matcher("ab", true, false).unwrap().regex;
         assert_eq!(regex_hl(&re, "😀ab"), vec![(2, 4)]);
     }
 
@@ -554,6 +612,102 @@ mod tests {
             let ranked = rank_files(&[hay.to_string()], needle, false, 10);
             assert!(!ranked.hits.is_empty(), "needle={needle:?} 应命中（候选含精确子序列）");
         }
+    }
+
+    #[test]
+    fn rank_strings_keeps_input_order_on_empty_query() {
+        // 空查询：保持传入顺序（调用方已排好序，或顺序本身有语义——buffers 的标签页序）
+        let candidates = vec!["b.txt".to_string(), "a.txt".to_string()];
+        let ranked = rank_strings(&candidates, "", 10);
+        let names: Vec<&str> = ranked.hits.iter().map(|(i, _)| candidates[*i].as_str()).collect();
+        assert_eq!(names, vec!["b.txt", "a.txt"], "空查询不重排");
+        assert!(ranked.hits.iter().all(|(_, hl)| hl.is_empty()), "空查询无高亮");
+        assert!(!ranked.more);
+        // more 判定：候选数超过 limit
+        let ranked = rank_strings(&candidates, "", 1);
+        assert_eq!(ranked.hits.len(), 1);
+        assert!(ranked.more);
+        // 空候选：空结果
+        assert_eq!(rank_strings(&[], "x", 10), Ranked { hits: Vec::new(), more: false });
+    }
+
+    #[test]
+    fn rank_strings_scores_and_tiebreaks_like_files() {
+        // 非空查询与 rank_files 同核：nucleo 分数降序、同分按候选字母序、UTF-16 hl
+        let candidates = vec!["src/lib.rs".to_string(), "srcx/lib.rs".to_string()];
+        let ranked = rank_strings(&candidates, "srclib", 10);
+        assert_eq!(ranked.hits[0].0, 0, "src/lib.rs 连贯命中排首位");
+        assert_eq!(
+            ranked.hits[0].1,
+            vec![(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)],
+            "s r c 跳过 / 命中 l i b"
+        );
+        // 截断与 more：命中 2 > limit 1
+        let ranked = rank_strings(&candidates, "s", 1);
+        assert_eq!(ranked.hits.len(), 1);
+        assert!(ranked.more);
+    }
+
+    #[test]
+    fn rank_lines_tiebreaks_by_line_number() {
+        // 三行同文本同分：按行号升序返回（稳定排序）
+        let lines = vec!["zzfoo".to_string(), "zzfoo".to_string(), "zzfoo".to_string()];
+        let (ranked, truncated) = rank_lines(&lines, "foo", 10);
+        assert!(!truncated);
+        assert_eq!(ranked.hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2], "同分行号升序");
+        assert!(
+            ranked.hits.iter().all(|(_, hl)| *hl == vec![(2, 3), (3, 4), (4, 5)]),
+            "hl 落在行内命中处（逐字符区间）"
+        );
+    }
+
+    #[test]
+    fn rank_lines_scores_before_line_number() {
+        // 分数优先于行号：更连贯的命中（行 1）排在更散的命中（行 0）前
+        let lines = vec!["f-o-o".to_string(), "foo".to_string()];
+        let (ranked, _) = rank_lines(&lines, "foo", 10);
+        assert_eq!(ranked.hits[0].0, 1, "连贯命中 foo 排首位");
+        // 截断到 limit：more 判定
+        let (ranked, _) = rank_lines(&lines, "o", 1);
+        assert_eq!(ranked.hits.len(), 1);
+        assert!(ranked.more);
+    }
+
+    #[test]
+    fn rank_lines_truncates_beyond_50k() {
+        // 行数超过 50_000：只打分前 50_000 行并返回截断标志
+        let mut lines = vec!["foo".to_string()];
+        lines.extend(std::iter::repeat_n(String::new(), 50_000));
+        assert_eq!(lines.len(), 50_001);
+        let (ranked, truncated) = rank_lines(&lines, "foo", 10);
+        assert!(truncated, "超过 50000 行报截断");
+        assert_eq!(ranked.hits, vec![(0, vec![(0, 1), (1, 2), (2, 3)])], "只有前 50000 行参与打分");
+        // 恰好 50000 行：不截断
+        let lines: Vec<String> =
+            (0..50_000).map(|i| if i == 0 { "foo".into() } else { String::new() }).collect();
+        let (ranked, truncated) = rank_lines(&lines, "foo", 10);
+        assert!(!truncated);
+        assert_eq!(ranked.hits.len(), 1);
+    }
+
+    #[test]
+    fn build_matcher_whole_word_wraps_boundaries() {
+        // 整词：\bfoo\b 对 "foobar" 不命中、对 "foo bar" 与 "a foo b" 命中；
+        // literal 快路径标志保持原值（宿主侧语义由 TextQuery.whole_word 承担）
+        let m = build_matcher("foo", true, true).unwrap();
+        assert!(m.literal);
+        assert_eq!(regex_hl(&m.regex, "foobar"), Vec::new(), "词内前缀不高亮");
+        assert_eq!(regex_hl(&m.regex, "foo bar"), vec![(0, 3)]);
+        assert_eq!(regex_hl(&m.regex, "a foo b"), vec![(2, 5)]);
+        // 正则查询同样只加边界、不 escape（用户正则语义保持）
+        let m = build_matcher("a.b", true, true).unwrap();
+        assert!(!m.literal);
+        assert!(m.regex.is_match("axb"));
+        // 关闭整词：与原行为一致（foobar 内的 foo 也命中）
+        let m = build_matcher("foo", true, false).unwrap();
+        assert_eq!(regex_hl(&m.regex, "foobar"), vec![(0, 3)]);
+        // 非法正则仍报错
+        assert!(build_matcher("(", true, true).is_err());
     }
 
     #[test]

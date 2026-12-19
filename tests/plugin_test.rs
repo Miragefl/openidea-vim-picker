@@ -359,6 +359,9 @@ fn big_text(n: usize) -> String {
 #[test]
 fn preview_windowing_small_and_big() {
     let mock = MockHost::install();
+    // 装上 mock 编辑器（与磁盘一致）：grep cursor 的 document(rel) 在 mock 下
+    // 无编辑器会 panic（mock 怪癖），装后未打开的文件返回 NotFound 走回落
+    mock.open_editor("/project/big.rs", "rust", &big_text(1200), &[]);
     mock.add_file("big.rs", &big_text(1200));
     mock.add_file("small.rs", "line0\nline1\n");
     let calls = calls();
@@ -403,6 +406,8 @@ fn preview_windowing_small_and_big() {
 #[test]
 fn preview_hl_binary_and_unknown_id() {
     let mock = MockHost::install();
+    // mock 编辑器同磁盘（cn.rs 的 document 命中；bin.rs 未打开走回落）
+    mock.open_editor("/project/cn.rs", "rust", "fn a() {}\n中文foo中文\n", &[]);
     mock.add_file("cn.rs", "fn a() {}\n中文foo中文\n");
     mock.add_file("bin.rs", "a\0b\n");
     let calls = calls();
@@ -444,6 +449,8 @@ fn preview_hl_binary_and_unknown_id() {
 #[test]
 fn protocol_flow_end_to_end() {
     let mock = MockHost::install();
+    // mock 编辑器同磁盘：cursor 的 document(rel) 需要 mock 有编辑器
+    mock.open_editor("/project/a.rs", "rust", "foo\nbar\n", &[]);
     mock.add_file("a.rs", "foo\nbar\n");
     let calls = calls();
     on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
@@ -704,6 +711,8 @@ fn rerun_command_while_open_posts_init_without_reveal() {
 #[test]
 fn preview_hl_only_for_window_lines() {
     let mock = MockHost::install();
+    // mock 编辑器同磁盘：cursor 的 document(rel) 需要 mock 有编辑器
+    mock.open_editor("/project/big.rs", "rust", &big_text(1200), &[]);
     mock.add_file("big.rs", &big_text(1200));
     // 匹配行 1000（窗口内）与行 3（窗口外，first=700 之后窗口不含 3）
     let calls = calls();
@@ -832,6 +841,77 @@ fn search_limit_is_max_results_times_two() {
     open_with(&mut plugin, &mock, "grep");
     send(&mut plugin, &mock, r#"{"t":"query","q":"x","seq":1}"#);
     assert_eq!(limits.borrow().as_slice(), &[400], "maxResults=200 → limit=400");
+}
+
+// ---- Task 2：resume 命令（lib.rs） ----
+
+/// resume：closed 暂存会话 + 记历史；run_command("resume") 恢复并重放
+/// init(resume=true) + 上次 results；无会话时通知且不 reveal。
+#[test]
+fn resume_command_restores_last_session() {
+    let mock = MockHost::install();
+    // mock 编辑器同磁盘：cursor 的 document(rel) 需要 mock 有编辑器
+    mock.open_editor("/project/a.rs", "rust", "foo\nbar\n", &[]);
+    mock.add_file("a.rs", "foo\nbar\n");
+    let calls = calls();
+    on_search_fixture(&mock, &calls, vec![("a.rs", 0, 0, "foo")], false);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "grep");
+    send(&mut plugin, &mock, r#"{"t":"query","q":"foo","seq":1}"#);
+    send(&mut plugin, &mock, r#"{"t":"cursor","id":"/project/a.rs:0"}"#);
+    // 无会话时先试 resume：通知、不 reveal（暂无可恢复会话）
+    let reveals_before = mock.revealed_views().len();
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    assert_eq!(mock.revealed_views().len(), reveals_before, "无可恢复会话不 reveal");
+    assert!(
+        mock.notifications().iter().any(|n| n.body.contains("没有可恢复的会话")),
+        "应发通知，实际 {:?}",
+        mock.notifications()
+    );
+
+    // 关闭弹窗：会话暂存 + 记历史（history.grep）
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    assert_eq!(
+        mock.storage()
+            .get("history.grep")
+            .map(|raw| openidea_vim_picker::history::parse(Some(raw.clone()))),
+        Some(vec!["foo".to_string()]),
+        "closed 时记录查询历史"
+    );
+
+    // resume：reveal + 页面 ready 后收到 init(resume=true, q, active) + 上次 results
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    assert!(
+        mock.revealed_views().len() > reveals_before,
+        "resume 应 reveal 弹窗"
+    );
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    let msgs = picker_msgs(&mock);
+    let Some(Outbound::Init { resume, q, active, history, .. }) =
+        msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. }))
+    else {
+        panic!("应有 resume 的 init，实际 {msgs:?}");
+    };
+    assert!(*resume);
+    assert_eq!(q.as_deref(), Some("foo"), "恢复上次查询");
+    assert_eq!(*active, Some(0), "恢复活动行下标");
+    assert_eq!(history.as_slice(), &["foo".to_string()], "init 下发历史");
+    let results: Vec<&Outbound> = msgs.iter().rev().filter(|m| matches!(m, Outbound::Results { .. })).collect();
+    let Some(Outbound::Results { items, more, note, mode, .. }) = results.first().copied() else {
+        panic!("init 前应重放 results，实际 {msgs:?}");
+    };
+    assert_eq!((*mode, *more, note.as_deref()), (Mode::Grep, false, None));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "/project/a.rs:0", "results 与上次相同");
+    // resume 不重调宿主：整个流程只调过一次搜索
+    assert_eq!(calls.borrow().len(), 1, "resume 不重算不调宿主");
+    // 恢复后的会话可继续响应查询（fixture 不按查询过滤：结果仍是固定那条）
+    send(&mut plugin, &mock, r#"{"t":"query","q":"bar","seq":2}"#);
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items[0].id, "/project/a.rs:0", "新查询正常返回 results");
+    assert_eq!(calls.borrow().len(), 2, "新查询正常调宿主");
 }
 
 /// N4：每次宿主搜索写耗时日志（字面量 / 毫秒 / 命中数 / limit_hit）。
