@@ -70,7 +70,7 @@ nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " 恢复上�
 | `Ctrl+d` / `Ctrl+u` / `Ctrl+n` / `Ctrl+p` / `Ctrl+f` / `Ctrl+b` | 预览区下 / 上滚半屏 |
 | `Ctrl+↑` / `Ctrl+↓` | 查询历史：更早 / 更近（按模式各自记录，最多 50 条，重启后仍在） |
 | `Enter` | 打开活动行并关闭（buffers 为切换到该编辑器） |
-| `Esc` | 关闭 |
+| `Esc` | 关闭（帮助浮层打开时先关浮层） |
 | `Tab` / `Shift+Tab` | 切换 grep ⇄ files（保留输入；仅这两种模式） |
 | `Ctrl+g` | 显示 / 隐藏隐藏文件（仅 grep / files） |
 | `Ctrl+/` | 键位帮助浮层（含各模式入口键） |

@@ -70,7 +70,7 @@ nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " resume las
 | `Ctrl+d` / `Ctrl+u` / `Ctrl+n` / `Ctrl+p` / `Ctrl+f` / `Ctrl+b` | scroll the preview down / up half a screen |
 | `Ctrl+↑` / `Ctrl+↓` | query history: older / newer (kept per mode, up to 50 entries, survives a restart) |
 | `Enter` | open the active row and close (buffers switches to that editor) |
-| `Esc` | close |
+| `Esc` | Close (closes the help overlay first when it is open) |
 | `Tab` / `Shift+Tab` | switch grep ⇄ files (keeps the query; these two modes only) |
 | `Ctrl+g` | show / hide hidden (dot) files (grep / files only) |
 | `Ctrl+/` | key help overlay (includes the leader entry keys for each mode) |

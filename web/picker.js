@@ -45,7 +45,7 @@
   const KEYS = [
     ["Ctrl+j / Ctrl+k、↑ / ↓", "列表移动（循环）"],
     ["Enter", "打开"],
-    ["Esc", "关闭"],
+    ["Esc", "关闭（帮助浮层开着时先关浮层）"],
     ["Tab / Shift+Tab", "切 grep ⇄ files", true],
     ["Ctrl+g", "显示 / 隐藏隐藏文件", true],
     ["Ctrl+u / d / n / p / f / b", "预览滚动（半屏）"],
@@ -609,7 +609,7 @@
     helpEl.replaceChildren(frag);
   }
 
-  // Ctrl+/：帮助浮层开关（打开浮层时列表仍可见；Esc 交宿主关弹窗）
+  // Ctrl+/：帮助浮层开关（打开浮层时列表仍可见；浮层开着时 Esc 先关浮层）
   function toggleHelp() {
     if (helpEl.hidden) {
       renderHelp();
@@ -798,8 +798,15 @@
     // 输入框未聚焦（鼠标刚点过列表 / 预览 / 宿主没送到）：先抢回焦点，组合键
     // 才直接生效；已在输入框上是空操作
     if (document.activeElement !== input) input.focus();
-    // Escape 不拦：交宿主关闭弹窗（README Dialogs：页面不 preventDefault 即宿主处理）
-    if (e.key === "Escape") return;
+    // Esc：帮助浮层开着 → 先关浮层并拦截（宿主据 defaultPrevented 不关弹窗）；
+    // 浮层没开 → 不拦截，交宿主关闭弹窗（README Dialogs）
+    if (e.key === "Escape") {
+      if (!helpEl.hidden) {
+        e.preventDefault();
+        helpEl.hidden = true;
+      }
+      return;
+    }
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey;   // 无修饰键
     const ctrlOnly = e.ctrlKey && !e.metaKey && !e.altKey; // 仅 Ctrl
     // Ctrl+字母统一小写比较（Caps Lock 下 e.key 是大写，toLowerCase 后仍生效）
