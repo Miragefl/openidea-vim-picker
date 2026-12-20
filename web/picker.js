@@ -53,6 +53,20 @@
     ["Ctrl+/", "帮助"],
     ["单击 / 双击", "选中 / 打开"],
   ];
+  // 模式入口键表（帮助浮层第二段）：编辑器聚焦时经 ~/.ideavimrc 生效的 leader
+  // 映射，让人在弹窗里也能查"找文件是哪个键"；顺序与 rc / README 一致
+  // [键, 模式名, 标识]：标识用于判定"当前"
+  const ENTRIES = [
+    ["<leader><leader>", "查找文件", "files"],
+    ["<leader>/", "全文搜索", "grep"],
+    ["<leader>,", "已打开编辑器", "buffers"],
+    ["<leader>sw", "搜光标词 / 选区", "grep-word"],
+    ["<leader>sb", "当前文件行", "lines"],
+    ["<leader>sd", "工作区诊断", "diag"],
+    ["<leader>sD", "当前文件诊断", "diag-file"],
+    ["<leader>sS", "符号", "symbols"],
+    ["<leader>sR", "恢复上次弹窗", "resume"],
+  ];
   // 看门狗阈值（真机验收 §4.1.1）：在途查询超 8s 无响应视为插件实例已丢失
   //（崩溃后宿主 1s 内重启新实例、无会话，在途查询永远无回应）；每 500ms 检查一次
   const WATCHDOG_MS = 8000;
@@ -384,6 +398,8 @@
     stHidden.textContent = special && state.showHidden ? "含隐藏文件" : "";
     stNote.textContent = state.note;
     renderHeadline();
+    // 浮层可见时跟着重渲染：「当前」入口标记随 Tab 切模式 / 新 init 变化
+    if (!helpEl.hidden) renderHelp();
   }
 
   // 占位文案随模式
@@ -538,10 +554,26 @@
     helpEl.hidden = false;
   }
 
-  // 重建键位表：按当前模式过滤（第三项为 true 的行仅 grep/files），全程
+  // 当前会话对应的入口标识（ENTRIES 第三项）：grep 开整词归「搜光标词 / 选区」，
+  // diagnostics 按 scope 分工作区 / 当前文件两入口；files / buffers / lines /
+  // symbols 标识即模式名；resume 是动作不是弹窗内模式，永不匹配、不带「当前」
+  function currentEntry() {
+    if (state.mode === "grep") return state.wholeWord ? "grep-word" : "grep";
+    if (state.mode === "diagnostics") return state.scope === "file" ? "diag-file" : "diag";
+    return state.mode;
+  }
+
+  // 重建键位表：分两段——「弹窗内键位」按当前模式过滤（第三项为 true 的行仅
+  // grep/files），「模式入口」固定 9 条 leader 键并给当前模式标「当前」。全程
   // textContent 渲染（帮助文案是常量，但规则不破——不用 innerHTML）
   function renderHelp() {
     const special = SPECIAL_MODES.has(state.mode);
+    const frag = document.createDocumentFragment();
+    // 第一段标题：弹窗内键位
+    const t1 = document.createElement("div");
+    t1.className = "help-title";
+    t1.textContent = "弹窗内键位";
+    frag.appendChild(t1);
     const dl = document.createElement("dl");
     for (const [keys, desc, specialOnly] of KEYS) {
       if (specialOnly && !special) continue;
@@ -551,7 +583,30 @@
       dd.textContent = desc;
       dl.append(dt, dd);
     }
-    helpEl.replaceChildren(dl);
+    frag.appendChild(dl);
+    // 第二段标题：模式入口（编辑器聚焦时按）
+    const t2 = document.createElement("div");
+    t2.className = "help-title";
+    t2.textContent = "模式入口（编辑器聚焦时按）";
+    frag.appendChild(t2);
+    const cur = currentEntry();
+    const entries = document.createElement("dl");
+    for (const [keys, label, id] of ENTRIES) {
+      const dt = document.createElement("dt");
+      dt.textContent = keys;
+      const dd = document.createElement("dd");
+      dd.textContent = label;
+      if (id === cur) {
+        // 「当前」标记缀在模式名后，随模式 / 整词 / scope 变化重渲染
+        const mark = document.createElement("span");
+        mark.className = "cur";
+        mark.textContent = "当前";
+        dd.appendChild(mark);
+      }
+      entries.append(dt, dd);
+    }
+    frag.appendChild(entries);
+    helpEl.replaceChildren(frag);
   }
 
   // Ctrl+/：帮助浮层开关（打开浮层时列表仍可见；Esc 交宿主关弹窗）

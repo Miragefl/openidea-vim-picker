@@ -73,7 +73,7 @@ nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " resume las
 | `Esc` | close |
 | `Tab` / `Shift+Tab` | switch grep ⇄ files (keeps the query; these two modes only) |
 | `Ctrl+g` | show / hide hidden (dot) files (grep / files only) |
-| `Ctrl+/` | key help overlay |
+| `Ctrl+/` | key help overlay (includes the leader entry keys for each mode) |
 | click / double-click a result row | select / open |
 
 The first keystroke after the popup opens goes to the query field — no click needed.

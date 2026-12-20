@@ -301,12 +301,25 @@ body {
   gap: 6px 16px;
   align-items: baseline;
 }
-/* 键位列等宽字体；最长一串（Ctrl+d/u/n/p/f/b）限宽换行，不把说明列挤出浮层 */
+/* 键位列等宽字体；列宽按最长键串（Ctrl+d/u/n/p/f/b，24 个等宽字符）定 18em，
+   一行放下不折行，真实弹窗列表区约 448px 时 dd 列仍留约 200px 放说明 */
 #help dt {
   font-family: var(--openidea-font-mono, ui-monospace, Menlo, monospace);
-  max-width: 15em;
+  max-width: 18em;
 }
 #help dd { margin: 0; min-width: 0; }
+/* 两段的小标题：弱化色小字，第二段标题与上一段 dl 之间留出间距 */
+.help-title {
+  margin: 6px 0 0;
+  font-size: 0.85em;
+  color: var(--openidea-fg-muted, GrayText);
+}
+/* 入口条目的「当前」标记：accent 色小字缀在模式名后 */
+#help .cur {
+  margin-left: 0.5em;
+  font-size: 0.85em;
+  color: var(--openidea-accent, #4a7dff);
+}
 
 /* ---- 页脚：条数 / 截断提示 / 隐藏文件状态 / 附注 / 错误槽位 ---- */
 #status {

@@ -73,7 +73,7 @@ nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " 恢复上�
 | `Esc` | 关闭 |
 | `Tab` / `Shift+Tab` | 切换 grep ⇄ files（保留输入；仅这两种模式） |
 | `Ctrl+g` | 显示 / 隐藏隐藏文件（仅 grep / files） |
-| `Ctrl+/` | 键位帮助浮层 |
+| `Ctrl+/` | 键位帮助浮层（含各模式入口键） |
 | 单击 / 双击结果行 | 选中 / 打开 |
 
 弹窗打开后第一个按键直接进输入框，不用先点一下。
