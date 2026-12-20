@@ -1580,3 +1580,177 @@ fn ready_without_session_rebuilds_lines_diagnostics_symbols_grep() {
     assert!(matches!(msgs.last(), Some(Outbound::Init { mode: Mode::Grep, .. })));
     assert_eq!(msgs.len(), 1, "grep 重建只有一条 init，实际 {msgs:?}");
 }
+
+// ---- 第二档：buffers MRU（editor-focused 事件 → storage） ----
+
+/// 以插件身份投递一批宿主事件（宿主 → 插件的事件通道，handle_events）。
+fn deliver(plugin: &mut VimPicker, mock: &MockHost, events: &[openidea_plugin::Event]) {
+    plugin.handle_events(events, &mock.invocation());
+}
+
+#[test]
+fn activate_subscribes_editor_focused() {
+    let mock = MockHost::install();
+    let mut plugin = VimPicker::default();
+    plugin.activate(&mock.context("viscum.picker")).unwrap();
+    assert!(
+        mock.subscriptions().contains(&openidea_plugin::EventKind::EditorFocused),
+        "activate 应订阅 editor-focused，实际 {:?}",
+        mock.subscriptions()
+    );
+}
+
+#[test]
+fn activate_without_events_capability_still_succeeds() {
+    // events 是可选权限：撤权时订阅失败静默，activate 仍成功（buffers 退回
+    // 标签页顺序，不因可选权限未授权而挂掉插件）
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    let mut plugin = VimPicker::default();
+    plugin.activate(&mock.context("viscum.picker")).unwrap();
+    assert!(!mock.subscriptions().contains(&openidea_plugin::EventKind::EditorFocused));
+}
+
+#[test]
+fn editor_focus_events_record_mru_in_storage() {
+    let mock = MockHost::install();
+    let mut plugin = VimPicker::default();
+    // 依次聚焦 a、b、c：MRU 最新在前
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(Some("/project/a.rs".into()))]);
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(Some("/project/b.rs".into()))]);
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(Some("/project/c.rs".into()))]);
+    assert_eq!(mock.storage().get("mru").map(String::as_str), Some(r#"["/project/c.rs","/project/b.rs","/project/a.rs"]"#));
+    // 再聚焦 a：移到最前
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(Some("/project/a.rs".into()))]);
+    assert_eq!(mock.storage().get("mru").map(String::as_str), Some(r#"["/project/a.rs","/project/c.rs","/project/b.rs"]"#));
+    // 无文件焦点（None）与未知事件：不进表
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(None)]);
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::Timer("t".into())]);
+    assert_eq!(
+        mock.storage().get("mru").map(String::as_str),
+        Some(r#"["/project/a.rs","/project/c.rs","/project/b.rs"]"#),
+        "None 焦点与其他事件不改 MRU"
+    );
+}
+
+#[test]
+fn buffers_after_focus_events_still_lists_focused_editor() {
+    // 聚焦 b、a 后当前编辑器为 a：mock 的 open_editors 只暴露聚焦编辑器，
+    // 首批 results 应照常列出 a（flag 当前）；MRU 排序本身由 mru::sort_editors
+    // 单测覆盖（mock 造不出多编辑器列表）
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    deliver(&mut plugin, &mock, &[
+        openidea_plugin::Event::EditorFocused(Some("/project/b.rs".into())),
+        openidea_plugin::Event::EditorFocused(Some("/project/a.rs".into())),
+    ]);
+    mock.open_editor("/project/a.rs", "rust", "x\n", &[]);
+    open_with(&mut plugin, &mock, "buffers");
+    let (_, items, _) = last_results(&mock);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, "a.rs");
+    assert_eq!(items[0].flag.as_deref(), Some("当前"));
+}
+
+// ---- 第二档：文档符号（document-symbols 命令） ----
+
+/// 构造一条 SymbolInfo（挂在 /project 下的绝对路径）。
+fn sym(name: &str, kind: &str, path: &str, line: u32, col: u32) -> openidea_plugin::SymbolInfo {
+    openidea_plugin::SymbolInfo {
+        name: name.into(),
+        kind: kind.into(),
+        container: None,
+        location: Location {
+            path: format!("/project/{path}"),
+            range: Range::new(Position::new(line, col), Position::new(line, col + 4)),
+        },
+    }
+}
+
+#[test]
+fn document_symbols_command_lists_symbols_in_outline_order() {
+    // document-symbols 命令：宿主返回乱序 → 首批 results 按 line 升序；
+    // init.mode == "docsymbols"；kind 透传；Enter 走 open_location
+    let mock = MockHost::install();
+    mock.add_file("src/a.rs", "x\n");
+    mock.open_editor("/project/src/a.rs", "rust", "struct App;\nfn main() {}\n", &[]);
+    // 宿主序故意乱序（line 10, 2, 5），建会话应排成 2, 5, 10
+    mock.set_lsp_document_symbols(
+        "/project",
+        "/project/src/a.rs",
+        vec![
+            sym("Helper", "class", "src/a.rs", 10, 0),
+            sym("App", "struct", "src/a.rs", 2, 0),
+            sym("main", "function", "src/a.rs", 5, 0),
+        ],
+    );
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "document-symbols");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + 首批 results，实际 {msgs:?}");
+    let Some(Outbound::Init { mode, .. }) = msgs.first() else {
+        panic!("首条应是 init，实际 {msgs:?}");
+    };
+    assert_eq!(*mode, Mode::DocSymbols, "wire 为 docsymbols");
+    let Some(Outbound::Results { items, more, .. }) = msgs.last() else {
+        panic!("应有首批 results，实际 {msgs:?}");
+    };
+    let lines: Vec<u32> = items.iter().filter_map(|i| i.line).collect();
+    assert_eq!(lines, vec![2, 5, 10], "按 line 升序（大纲顺序）");
+    assert_eq!(items[0].text.as_deref(), Some("App"));
+    assert_eq!(items[0].kind.as_deref(), Some("struct"));
+    assert_eq!(items[0].path, "src/a.rs");
+    assert_eq!(items[0].id, "/project/src/a.rs:2:0");
+    assert!(!more);
+    // Enter → open_location(path, line, col)
+    send(&mut plugin, &mock, r#"{"t":"open","id":"/project/src/a.rs:5:0"}"#);
+    assert_eq!(mock.opened_locations(), vec![("/project/src/a.rs".to_string(), 5, 0)]);
+}
+
+#[test]
+fn document_symbols_without_focused_editor_errors() {
+    // 无焦点编辑器：Init + Error「需要先聚焦一个编辑器」，无首批 results
+    let mock = MockHost::install();
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "document-symbols");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，实际 {msgs:?}");
+    assert!(matches!(&msgs[0], Outbound::Init { mode: Mode::DocSymbols, .. }));
+    assert!(
+        matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要先聚焦一个编辑器")),
+        "实际 {msgs:?}"
+    );
+}
+
+#[test]
+fn document_symbols_denied_semantics_degrades_with_init_error() {
+    // 撤掉 code.semantics：Init + Error 授权指引
+    let mock = MockHost::install().with_capabilities(&["project.read", "storage", "editor.read"]);
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "document-symbols");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，实际 {msgs:?}");
+    assert!(
+        matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要授权 code.semantics")),
+        "实际 {msgs:?}"
+    );
+}
+
+#[test]
+fn ready_without_session_rebuilds_doc_symbols_session() {
+    // 无会话时页面 ready{mode:"docsymbols"}（看门狗重连）：重建会话并出 init + 首批
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+    mock.set_lsp_document_symbols("/project", "/project/a.rs", vec![sym("a", "function", "a.rs", 0, 0)]);
+    let mut plugin = VimPicker::default();
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"docsymbols"}"#);
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + 首批 results，实际 {msgs:?}");
+    assert!(matches!(&msgs[0], Outbound::Init { mode: Mode::DocSymbols, .. }));
+    let Some(Outbound::Results { items, .. }) = msgs.last() else {
+        panic!("应有首批 results，实际 {msgs:?}");
+    };
+    assert_eq!(items.len(), 1, "重建的 docsymbols 会话照常出候选");
+}

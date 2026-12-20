@@ -1,6 +1,6 @@
 # openidea-vim-picker
 
-[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [Telescope](https://github.com/nvim-telescope/telescope.nvim) 式搜索弹窗：项目全文正则搜索（grep）、文件名模糊查找（files）、已打开编辑器（buffers）、当前文件行（lines）、诊断（diagnostics）与工作区符号（symbols），左边结果列表、右边实时预览，用 Vim 的 leader 映射唤起。
+[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [Telescope](https://github.com/nvim-telescope/telescope.nvim) 式搜索弹窗：项目全文正则搜索（grep）、文件名模糊查找（files）、已打开编辑器（buffers）、当前文件行（lines）、诊断（diagnostics）、工作区符号（symbols）与当前文件符号（document symbols），左边结果列表、右边实时预览，用 Vim 的 leader 映射唤起。
 
 [English](README.md)
 
@@ -11,9 +11,10 @@
 - `Enter` 在编辑器里打开并定位到匹配列，弹窗关闭；`Esc` 或点击弹窗外部关闭。
 - 遵守 `.gitignore`；隐藏文件默认不显示，`Ctrl+g` 切换；`filesExclude` 设置可加自己的排除规则。
 - 全部逻辑跑在插件的 WASM 里，搜索用 OpenIDEA 内置能力——不需要 `rg` / `fzf` 等外部程序。
-- `<leader>,` —— **buffers**：已打开的编辑器（标签页顺序），未保存标 `●`、当前标"当前"；预览用编辑器实时内容；`Enter` 切换过去且不动光标。
+- `<leader>,` —— **buffers**：已打开的编辑器按最近使用排序（聚焦过的文件靠前，当前文件排最后），未保存标 `●`、当前标"当前"；预览用编辑器实时内容；`Enter` 切换过去且不动光标。
 - `<leader>sw` —— **光标词 / 选区 grep**：normal 模式取光标所在词并整词匹配（页脚显示"整词"），visual 模式预填选区文本，按 grep 规则搜索（含正则元字符时按正则）；预填可编辑。
 - `<leader>sb` —— **lines**：当前文件逐行模糊查找，`Enter` 定位到该行首个命中列。
+- `<leader>ss` —— **文档符号**：当前文件的类 / 函数 / 方法等结构（语言服务器大纲），空查询列全部、输入即按名称模糊过滤，行右侧显示行号；`Enter` 跳到定义。
 - `<leader>sd` / `<leader>sD` —— **diagnostics**：工作区 / 当前文件的 Problems，按 error > warning > info > hint 再按路径行号排序。
 - `<leader>sS` —— **symbols**：宿主索引的工作区符号模糊搜索。
 - `<leader>sR` —— **resume**：原样恢复刚关闭的弹窗（模式、查询、结果、活动行）。
@@ -30,19 +31,18 @@
 
 1. 在 [Releases](https://github.com/Miragefl/openidea-vim-picker/releases) 下载 `viscum.picker-<版本>.oiplugin`。
 2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → 选那个 `.oiplugin` → 接受。包未签名，安装页会提示。
-3. 授权时会有必需的 `project.read`、`storage` 与可选的 `editor.read`（拒绝可选权限时 grep / files / diagnostics-file 仍可用，buffers / lines / 光标词 grep 会提示授权）→ **Reload**，然后加下面的映射。从 0.1.0 升级到 0.2.0 时 IDE 会就新的可选权限询问一次。
-
+3. 授权时会有必需的 `project.read`、`storage` 与可选的 `editor.read`、`code.semantics`、`events`（拒绝可选权限时 grep / files / diagnostics-file 仍可用；buffers / lines / 光标词 grep 会提示授权 `editor.read`，文档符号提示授权 `code.semantics`，`events` 用于记录 buffers 的最近使用顺序）→ **Reload**，然后加下面的映射。从 0.1.0 升级到 0.2.0 时 IDE 会就新的可选权限询问一次。
 ### 从源码安装
 
 ```sh
 git clone https://github.com/Miragefl/openidea-vim-picker
 cd openidea-vim-picker
-cargo test                # 可选：153 个用例，跑在 SDK 的 mock host 上
+cargo test                # 可选：197 个用例，跑在 SDK 的 mock host 上
 openidea-plugin build     # → dist/plugin.wasm
 openidea-plugin link      # 把这个目录加载进 IDE
 ```
 
-在 OpenIDEA：**Settings › Plugins** → 启用 *Vim Picker* → 授权必需的 `project.read`、`storage` 与可选的 `editor.read` → **Reload**。
+在 OpenIDEA：**Settings › Plugins** → 启用 *Vim Picker* → 授权必需的 `project.read`、`storage` 与可选的 `editor.read`、`code.semantics`、`events` → **Reload**。
 
 把映射加到 `~/.openideavimrc`（或 `~/.ideavimrc`）：
 
@@ -54,13 +54,14 @@ nnoremap <leader>,        <Action>(plugin.viscum.picker.buffers)    " 已打开�
 nnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " 搜光标词（整词）
 xnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " 搜选区
 nnoremap <leader>sb       <Action>(plugin.viscum.picker.lines)      " 当前文件行
+nnoremap <leader>ss       <Action>(plugin.viscum.picker.document-symbols) " 文档符号
 nnoremap <leader>sd       <Action>(plugin.viscum.picker.diagnostics)     " 工作区诊断
 nnoremap <leader>sD       <Action>(plugin.viscum.picker.diagnostics-file) " 当前文件诊断
 nnoremap <leader>sS       <Action>(plugin.viscum.picker.symbols)    " 工作区符号
 nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " 恢复上次弹窗
 ```
 
-`:source ~/.openideavimrc` 或重启。映射在编辑器聚焦时生效；焦点在别处时用 Find Action 搜 *Vim Picker: Grep* / *Files* / *Grep Word* / *Buffers* / *Buffer Lines* / *Diagnostics* / *Buffer Diagnostics* / *Symbols* / *Resume*。
+`:source ~/.openideavimrc` 或重启。映射在编辑器聚焦时生效；焦点在别处时用 Find Action 搜 *Vim Picker: Grep* / *Files* / *Grep Word* / *Buffers* / *Buffer Lines* / *Document Symbols* / *Diagnostics* / *Buffer Diagnostics* / *Symbols* / *Resume*。
 
 ## 弹窗内键位
 
@@ -105,6 +106,7 @@ src/lib.rs                Plugin + Views：命令打开弹窗，页面消息 →
 src/session.rs            会话状态机（query / mode / hidden / cursor / open）
 src/editor.rs             编辑器快照、光标词 / 选区纯函数
 src/history.rs            按模式的查询历史
+src/mru.rs                buffers 的最近使用顺序（editor-focused 事件 → storage）
 src/problems.rs           诊断扁平化与排序
 src/search.rs             正则编译（smart case）、grep 过滤、nucleo 模糊打分
 src/preview.rs            预览开窗、高亮、LRU 缓存

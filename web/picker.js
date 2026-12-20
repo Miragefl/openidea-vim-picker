@@ -18,7 +18,7 @@
   // 左栏占比范围（与 Rust SPLIT_RANGE 一致；storage 记忆由 Rust 在 split 消息里完成）
   const SPLIT_MIN = 0.2;
   const SPLIT_MAX = 0.6;
-  // 输入框占位文案随模式切换（六模式）
+  // 输入框占位文案随模式切换（七模式）
   const PLACEHOLDER = {
     grep: "输入正则开始搜索",
     files: "输入文件名模糊匹配",
@@ -26,6 +26,7 @@
     lines: "输入关键词",
     diagnostics: "输入消息或路径过滤",
     symbols: "输入符号名",
+    docsymbols: "输入符号名过滤",
   };
   // 标题行文案（输入框上方）：按模式给出 { title, desc }；grep 的 wholeWord
   // 与 diagnostics 的 scope（DIAG_FILE_DESC）是变体，renderHeadline 里拼
@@ -36,6 +37,7 @@
     lines: { title: "当前文件行", desc: "在当前文件里按行模糊查找，Enter 跳到该行" },
     diagnostics: { title: "诊断", desc: "列出项目里的问题，Enter 跳到位置" },
     symbols: { title: "符号", desc: "在项目索引里按名称搜符号，Enter 跳到定义" },
+    docsymbols: { title: "文档符号", desc: "当前文件的类 / 函数 / 方法等结构，Enter 跳到定义" },
   };
   // diagnostics 文件入口（init.scope="file"）的说明变体
   const DIAG_FILE_DESC = "列出当前文件里的问题，Enter 跳到位置";
@@ -62,6 +64,7 @@
     ["<leader>,", "已打开编辑器", "buffers"],
     ["<leader>sw", "搜光标词 / 选区", "grep-word"],
     ["<leader>sb", "当前文件行", "lines"],
+    ["<leader>ss", "文档符号", "docsymbols"],
     ["<leader>sd", "工作区诊断", "diag"],
     ["<leader>sD", "当前文件诊断", "diag-file"],
     ["<leader>sS", "符号", "symbols"],
@@ -77,7 +80,7 @@
   /* ---------- 页面状态 ---------- */
 
   const state = {
-    mode: "grep",       // 当前模式："grep" | "files" | "buffers" | "lines" | "diagnostics" | "symbols"
+    mode: "grep",       // 当前模式："grep" | "files" | "buffers" | "lines" | "diagnostics" | "symbols" | "docsymbols"
     showHidden: false,  // 隐藏文件开关（本地镜像；Ctrl+g 翻转并发 hidden 消息，仅 grep/files）
     wholeWord: false,   // 整词匹配开关（init 推来；标题行「· 整词」后缀）
     scope: "project",   // 诊断入口范围："project" | "file"（init 推来；标题行说明变体）
@@ -246,8 +249,9 @@
       }
       const loc = document.createElement("span");
       loc.className = "loc";
-      // 行号展示 +1（协议 0-based）；lines 模式只显示行号
-      loc.textContent = state.mode === "lines" ? String(item.line + 1) : item.path + ":" + (item.line + 1);
+      // 行号展示 +1（协议 0-based）；lines / docsymbols 都是当前文件，只显示行号
+      loc.textContent =
+        state.mode === "lines" || state.mode === "docsymbols" ? String(item.line + 1) : item.path + ":" + (item.line + 1);
       row.appendChild(loc);
     }
     return row;
@@ -556,7 +560,8 @@
 
   // 当前会话对应的入口标识（ENTRIES 第三项）：grep 开整词归「搜光标词 / 选区」，
   // diagnostics 按 scope 分工作区 / 当前文件两入口；files / buffers / lines /
-  // symbols 标识即模式名；resume 是动作不是弹窗内模式，永不匹配、不带「当前」
+  // symbols / docsymbols 标识即模式名；resume 是动作不是弹窗内模式，永不匹配、
+  // 不带「当前」
   function currentEntry() {
     if (state.mode === "grep") return state.wholeWord ? "grep-word" : "grep";
     if (state.mode === "diagnostics") return state.scope === "file" ? "diag-file" : "diag";
@@ -564,7 +569,7 @@
   }
 
   // 重建键位表：分两段——「弹窗内键位」按当前模式过滤（第三项为 true 的行仅
-  // grep/files），「模式入口」固定 9 条 leader 键并给当前模式标「当前」。全程
+  // grep/files），「模式入口」固定 10 条 leader 键并给当前模式标「当前」。全程
   // textContent 渲染（帮助文案是常量，但规则不破——不用 innerHTML）
   function renderHelp() {
     const special = SPECIAL_MODES.has(state.mode);
@@ -644,7 +649,7 @@
   // 命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——seq 不
   // 回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
   function onInit(msg) {
-    // 模式白名单：六模式之外的一律按 grep（防脏数据走丢 placeholder 等映射）
+    // 模式白名单：七模式之外的一律按 grep（防脏数据走丢 placeholder 等映射）
     state.mode = Object.prototype.hasOwnProperty.call(PLACEHOLDER, msg.mode) ? msg.mode : "grep";
     state.showHidden = msg.showHidden === true;
     state.filesTruncated = msg.filesTruncated === true;

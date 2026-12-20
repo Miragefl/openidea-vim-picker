@@ -12,6 +12,8 @@ engines.openidea = "^1.21"
 # 由 `openidea-plugin build` 产出。代码在命令首次运行时加载；
 # 此前下方命令会先出现在 Find Action 里。
 wasm = "dist/plugin.wasm"
+# editor-focused 唤醒：弹窗未开时也记 buffers 的最近使用顺序（设计稿 §9.2）
+activation = ["on-event:editor-focused"]
 
 # 代码可做的事情，安装时由用户批准。
 # v0.1.61 实际的 capability 模型只有 project.read / storage 等枚举项：
@@ -22,12 +24,16 @@ wasm = "dist/plugin.wasm"
 required = ["project.read", "storage"]
 # editor.read 可选：撤权时 grep-word / lines 降级为提示、buffers 报授权指引，
 # grep / files / diagnostics-file（只取编辑器 path）不受影响
-optional = ["editor.read"]
+# code.semantics 可选：撤权时文档符号模式报授权指引（第二档）
+# events 可选：撤权时 MRU 表不更新，buffers 退回标签页顺序
+optional = ["editor.read", "code.semantics", "events"]
 
 [capabilities.reasons]
 "project.read" = "全文搜索、文件列表、读取文件做预览，以及按 Enter 时打开选中的文件与行。"
-"storage" = "记忆弹窗左右分栏比例（splitRatio）与各模式的查询历史。"
+"storage" = "记忆弹窗左右分栏比例（splitRatio）、各模式的查询历史与已打开编辑器的最近使用顺序。"
 "editor.read" = "读取当前编辑器的选区与文本（搜光标词、当前文件行）、列出已打开编辑器，以及用未保存内容做预览。"
+"code.semantics" = "读取当前文件的语言服务器符号（文档符号模式）。"
+"events" = "监听编辑器焦点切换，记录最近使用顺序（buffers 模式按最近使用排序）。"
 
 [[contributes.commands]]
 id = "grep"
@@ -67,6 +73,11 @@ category = "Vim Picker"
 [[contributes.commands]]
 id = "symbols"
 title = "Vim Picker: Symbols"
+category = "Vim Picker"
+
+[[contributes.commands]]
+id = "document-symbols"
+title = "Vim Picker: Document Symbols"
 category = "Vim Picker"
 
 [[contributes.commands]]

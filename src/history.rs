@@ -22,6 +22,7 @@ pub fn key(mode: Mode) -> String {
         Mode::Lines => "lines",
         Mode::Diagnostics => "diagnostics",
         Mode::Symbols => "symbols",
+        Mode::DocSymbols => "docsymbols",
     };
     format!("{PREFIX}{name}")
 }
@@ -142,6 +143,7 @@ mod tests {
         assert_eq!(key(Mode::Lines), "history.lines");
         assert_eq!(key(Mode::Diagnostics), "history.diagnostics");
         assert_eq!(key(Mode::Symbols), "history.symbols");
+        assert_eq!(key(Mode::DocSymbols), "history.docsymbols");
     }
 
     #[test]

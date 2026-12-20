@@ -108,6 +108,9 @@ pub struct SessionExtra {
     pub open_editors: Vec<openidea_plugin::OpenEditor>,
     /// 扁平化后的项目诊断（diagnostics 模式候选）。
     pub problems: Vec<crate::problems::FlatProblem>,
+    /// 当前文件的文档符号（docsymbols 模式候选；已按
+    /// `location.range.start.line` 升序——大纲顺序）。
+    pub doc_symbols: Vec<openidea_plugin::SymbolInfo>,
     /// 诊断入口范围（init.scope 下发；文件入口为 File，页面标题说明随之变化）。
     pub scope: Scope,
     /// 整词匹配开关初值（init.wholeWord 下发）。
@@ -127,6 +130,7 @@ impl Default for SessionExtra {
             editor: None,
             open_editors: Vec::new(),
             problems: Vec::new(),
+            doc_symbols: Vec::new(),
             scope: Scope::Project,
             whole_word: false,
             prefill: None,
@@ -196,6 +200,8 @@ pub struct Session {
     pub open_editors: Vec<openidea_plugin::OpenEditor>,
     /// 扁平化后的项目诊断（diagnostics 模式候选）。
     pub problems: Vec<crate::problems::FlatProblem>,
+    /// 当前文件的文档符号（docsymbols 模式候选，建会话时按行号升序）。
+    pub doc_symbols: Vec<openidea_plugin::SymbolInfo>,
     /// 诊断入口范围（init.scope 下发，会话内不改动）。
     pub scope: Scope,
     /// 整词匹配开关（init.wholeWord 下发）。
@@ -262,6 +268,7 @@ impl Session {
             editor: extra.editor,
             open_editors: extra.open_editors,
             problems: extra.problems,
+            doc_symbols: extra.doc_symbols,
             scope: extra.scope,
             whole_word: extra.whole_word,
             prefill: extra.prefill,
@@ -367,11 +374,12 @@ impl Session {
         if self.mode == Mode::Files {
             out.extend(self.compute_files());
         }
-        // buffers / diagnostics 的候选在会话里（建会话时取样），随 init 出首批；
-        // lines / symbols 查询驱动，不带首批
+        // buffers / diagnostics / docsymbols 的候选在会话里（建会话时取样），
+        // 随 init 出首批；lines / symbols 查询驱动，不带首批
         match self.mode {
             Mode::Buffers => out.extend(self.compute_buffers()),
             Mode::Diagnostics => out.extend(self.compute_diagnostics()),
+            Mode::DocSymbols => out.extend(self.compute_doc_symbols()),
             _ => {}
         }
         out
@@ -392,6 +400,7 @@ impl Session {
             Mode::Lines => self.compute_lines(),
             Mode::Diagnostics => self.compute_diagnostics(),
             Mode::Symbols => self.compute_symbols(bridge),
+            Mode::DocSymbols => self.compute_doc_symbols(),
         }
     }
 
@@ -1042,6 +1051,78 @@ impl Session {
                 out
             }
         }
+    }
+
+    /// 文档符号主流程：数据源为建会话时取样的 `doc_symbols`（当前文件的
+    /// 语言服务器符号，已按行号升序——大纲顺序），不调宿主。init_error 有值
+    /// → 回 Error（与 buffers 同款）；空查询全部按序取前 max_results（超出
+    /// `more`，`hl = []`）；有查询对 name 列表 `rank_strings` 过滤，hl 落在
+    /// name 上。
+    fn compute_doc_symbols(&mut self) -> Vec<Outbound> {
+        // 数据源加载失败（撤权 / 无焦点编辑器）：每次查询都回同款 error
+        //（R2/H2，与 compute_buffers 一致）
+        if let Some(err) = self.init_error.clone() {
+            return self.fail(err);
+        }
+        let limit = self.settings.max_results as usize;
+        // 候选 → 结果行的小工具：id = "{abs}:{line}:{col}"，table 记 (abs, line, col)，
+        // 路径展示相对根（根外退回绝对路径）
+        let make_item = |sym: &openidea_plugin::SymbolInfo, hl: Vec<(u32, u32)>| {
+            let abs = sym.location.path.clone();
+            let line = sym.location.range.start.line;
+            let col = sym.location.range.start.character;
+            let id = format!("{abs}:{line}:{col}");
+            (id, abs, line, col, hl, sym.name.clone(), sym.kind.clone())
+        };
+        let (items, more) = if self.q.is_empty() {
+            // 空查询：全部按大纲顺序取前 limit，无高亮
+            let more = self.doc_symbols.len() > limit;
+            self.table.clear();
+            let mut items = Vec::new();
+            for sym in self.doc_symbols.iter().take(limit) {
+                let (id, abs, line, col, _, name, kind) = make_item(sym, Vec::new());
+                self.table.insert(id.clone(), (abs, line, col));
+                items.push(Item {
+                    id,
+                    path: rel_to_root(&sym.location.path, &self.root).unwrap_or(&sym.location.path).to_string(),
+                    line: Some(line),
+                    text: Some(name),
+                    hl: Vec::new(),
+                    col: Some(col),
+                    kind: Some(kind),
+                    tone: None,
+                    flag: None,
+                });
+            }
+            (items, more)
+        } else {
+            // 有查询：对 name 打分过滤
+            let names: Vec<String> = self.doc_symbols.iter().map(|s| s.name.clone()).collect();
+            let ranked = search::rank_strings(&names, &self.q, limit);
+            let more = ranked.more;
+            self.table.clear();
+            let mut items = Vec::new();
+            for (idx, hl) in ranked.hits {
+                let sym = &self.doc_symbols[idx];
+                let (id, abs, line, col, hl, name, kind) = make_item(sym, hl);
+                self.table.insert(id.clone(), (abs, line, col));
+                items.push(Item {
+                    id,
+                    path: rel_to_root(&sym.location.path, &self.root).unwrap_or(&sym.location.path).to_string(),
+                    line: Some(line),
+                    text: Some(name),
+                    hl,
+                    col: Some(col),
+                    kind: Some(kind),
+                    tone: None,
+                    flag: None,
+                });
+            }
+            (items, more)
+        };
+        // 发 Results 前记录（resume 与模式往返恢复用）
+        self.last_results = Some((items.clone(), more, None));
+        vec![Outbound::Results { seq: self.seq, mode: Mode::DocSymbols, items, more, note: None }]
     }
 
     /// 把当前查询记入本模式的历史（q 非空且列表有变化时回写 storage；
@@ -1818,7 +1899,7 @@ mod tests {
         // 四个新模式下发 Mode / Hidden：出站为空（新模式是独立入口，Tab 不可达——
         // 修正 2：仅 grep ↔ files 互切才重算，新模式收到切换不改模式不出站）
         let bridge = FakeBridge::new(TextSearch::default());
-        for mode in [Mode::Buffers, Mode::Lines, Mode::Diagnostics, Mode::Symbols] {
+        for mode in [Mode::Buffers, Mode::Lines, Mode::Diagnostics, Mode::Symbols, Mode::DocSymbols] {
             let mut session = extra_session(mode);
             let other = if mode == Mode::Buffers { Mode::Lines } else { Mode::Buffers };
             let out = session.handle(Inbound::Mode { mode: other }, &bridge);
@@ -2329,7 +2410,166 @@ mod tests {
         assert!(session.table.is_empty());
     }
 
-    // ---- whole_word ----
+    // ---- doc_symbols（第二档：文档符号） ----
+
+    /// 带文档符号列表的 docsymbols 会话（符号视为当前文件 /project/a.rs 的）。
+    fn doc_session(symbols: Vec<openidea_plugin::SymbolInfo>) -> Session {
+        Session::new(
+            Mode::DocSymbols,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { doc_symbols: symbols, ..SessionExtra::default() },
+        )
+    }
+
+    #[test]
+    fn doc_symbols_empty_query_lists_all_in_outline_order() {
+        // 空查询：全部按行号升序（大纲顺序，建会话时已排好）取前 max_results，
+        // hl 空、kind 透传；table 三元组 (abs, line, col)
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = doc_session(vec![
+            symbol("App", "class", "/project/a.rs", 0, 0),
+            symbol("new", "method", "/project/a.rs", 4, 4),
+            symbol("MAX", "constant", "/project/a.rs", 9, 0),
+        ]);
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { mode, items, more, note, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(*mode, Mode::DocSymbols);
+        assert!(!more);
+        assert_eq!(note.as_deref(), None);
+        let names: Vec<&str> = items.iter().map(|i| i.text.as_deref().unwrap()).collect();
+        assert_eq!(names, vec!["App", "new", "MAX"], "空查询保持大纲顺序");
+        assert!(items.iter().all(|i| i.hl.is_empty()), "空查询无高亮");
+        assert_eq!(items[1].id, "/project/a.rs:4:4");
+        assert_eq!(items[1].path, "a.rs");
+        assert_eq!(items[1].line, Some(4));
+        assert_eq!(items[1].col, Some(4));
+        assert_eq!(items[1].kind.as_deref(), Some("method"));
+        assert_eq!(items[1].tone, None);
+        assert_eq!(items[1].flag, None);
+        assert_eq!(session.table.get("/project/a.rs:4:4"), Some(&("/project/a.rs".to_string(), 4, 4)));
+        assert_eq!(session.last_results.as_ref().map(|(i, m, _)| (i.len(), *m)), Some((3, false)));
+        // 超过 max_results：截断并置 more
+        let mut session = doc_session(vec![
+            symbol("a", "function", "/project/a.rs", 0, 0),
+            symbol("b", "function", "/project/a.rs", 1, 0),
+            symbol("c", "function", "/project/a.rs", 2, 0),
+        ]);
+        session.settings.max_results = 2;
+        let out = session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items.len(), 2, "截到 max_results");
+        assert!(more);
+    }
+
+    #[test]
+    fn doc_symbols_query_filters_by_name_with_hl() {
+        // 有查询：对 name 列表 rank_strings；hl 落在 text（name）上；kind 透传
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = doc_session(vec![
+            symbol("format_value", "function", "/project/a.rs", 2, 0),
+            symbol("parse_value", "function", "/project/a.rs", 6, 0),
+            symbol("App", "class", "/project/a.rs", 0, 0),
+        ]);
+        let out = session.handle(Inbound::Query { q: "format".into(), seq: 1 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(!more, "只有 format_value 命中");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text.as_deref(), Some("format_value"));
+        assert_eq!(items[0].id, "/project/a.rs:2:0");
+        assert_eq!(items[0].kind.as_deref(), Some("function"));
+        assert_eq!(
+            items[0].hl,
+            vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)],
+            "hl 落在 name 上（format 前缀逐字符命中）"
+        );
+        assert_eq!(session.table.get("/project/a.rs:2:0"), Some(&("/project/a.rs".to_string(), 2, 0)));
+        // 超过 max_results：截断并置 more
+        session.settings.max_results = 1;
+        let out = session.handle(Inbound::Query { q: "value".into(), seq: 2 }, &bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.first() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert_eq!(items.len(), 1, "截到 max_results");
+        assert!(more, "命中 2 > limit 1");
+    }
+
+    #[test]
+    fn doc_symbols_enter_opens_location_and_records_history() {
+        // Enter：open_location(path, line, col)；成功后把查询记入 history.docsymbols
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = doc_session(vec![symbol("main", "function", "/project/a.rs", 3, 2)]);
+        session.handle(Inbound::Query { q: "main".into(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Open { id: "/project/a.rs:3:2".into() }, &bridge);
+        assert!(matches!(out.as_slice(), [Outbound::Opened]));
+        assert_eq!(bridge.open_calls.borrow().as_slice(), &[("/project/a.rs".to_string(), 3, 2)]);
+        let raw = bridge.get_storage("history.docsymbols").expect("Enter 成功后应写 history.docsymbols");
+        assert_eq!(crate::history::parse(Some(raw)), vec!["main".to_string()]);
+    }
+
+    #[test]
+    fn doc_symbols_init_error_repeats_on_query() {
+        // init_error（撤权 / 无焦点编辑器）：每次查询都回同款 error，不回 results
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = Session::new(
+            Mode::DocSymbols,
+            default_settings(),
+            "/project".into(),
+            empty_index(),
+            None,
+            SessionExtra { init_error: Some("需要授权 code.semantics：Settings › Plugins › Vim Picker".into()), ..SessionExtra::default() },
+        );
+        let out = session.handle(Inbound::Query { q: "App".into(), seq: 1 }, &bridge);
+        assert_eq!(out.len(), 1);
+        assert!(
+            matches!(&out[0], Outbound::Error { msg } if msg.contains("需要授权 code.semantics")),
+            "实际 {out:?}"
+        );
+        assert!(session.table.is_empty(), "错误路径清空结果表");
+        assert_eq!(session.last_results, Some((Vec::new(), false, None)));
+    }
+
+    #[test]
+    fn init_doc_symbols_carries_first_results() {
+        // docsymbols 与 buffers 同款：init 后紧跟首批 results
+        let bridge = FakeBridge::new(TextSearch::default());
+        let mut session = doc_session(vec![symbol("main", "function", "/project/a.rs", 0, 0)]);
+        assert_eq!(init_shapes(&mut session, &bridge), vec!["init", "results"]);
+        // 无数据但无错误（宿主回空列表）：同样 init + 空 results
+        let mut session = doc_session(Vec::new());
+        assert_eq!(init_shapes(&mut session, &bridge), vec!["init", "results"]);
+        let out = session.initial_messages(&bridge);
+        let Some(Outbound::Results { items, more, .. }) = out.last() else {
+            panic!("应有 results，实际 {out:?}");
+        };
+        assert!(items.is_empty());
+        assert!(!more);
+    }
+
+    #[test]
+    fn doc_symbols_cursor_centers_symbol_line() {
+        // cursor：走实时文档路径（document 优先），预览居中到符号行
+        let bridge = FakeBridge::new(TextSearch::default())
+            .with_document("a.rs", Document { version: 1, text: "fn main() {}\nlet x = 1;\n".into() });
+        let mut session = doc_session(vec![symbol("unused", "constant", "/project/a.rs", 1, 4)]);
+        session.handle(Inbound::Query { q: String::new(), seq: 1 }, &bridge);
+        let out = session.handle(Inbound::Cursor { id: "/project/a.rs:1:4".into() }, &bridge);
+        let Some(Outbound::Preview { line, path, .. }) = out.first() else {
+            panic!("应有 preview，实际 {out:?}");
+        };
+        assert_eq!(*line, 1, "居中到符号行（files/buffers 之外的默认行为）");
+        assert_eq!(path, "a.rs");
+        assert_eq!(*bridge.document_calls.borrow(), 1, "cursor 走 document 实时内容");
+    }
+
 
     #[test]
     fn grep_whole_word_pushes_to_host_and_local_regex() {

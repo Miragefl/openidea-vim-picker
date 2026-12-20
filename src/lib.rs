@@ -6,6 +6,7 @@
 
 pub mod editor;
 pub mod history;
+pub mod mru;
 pub mod preview;
 pub mod problems;
 pub mod proto;
@@ -14,7 +15,7 @@ pub mod session;
 pub mod settings;
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin};
+use openidea_plugin::{Context, Error, Event, EventKind, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin};
 
 use crate::editor::SnapErr;
 use proto::{Inbound, Mode, Outbound, Scope};
@@ -42,6 +43,9 @@ enum Launch {
         /// `editor.read` 也能用）。
         file: bool,
     },
+    /// 取当前文件的文档符号（docsymbols 数据源；只经编辑器 path，
+    /// `code.semantics` 由宿主门控）。
+    DocSymbols,
 }
 
 /// 命令 id → (初始模式, 取数需求)。
@@ -56,6 +60,7 @@ fn launch_of(id: &str) -> Result<(Mode, Launch), Error> {
         "lines" => (Mode::Lines, Launch::Lines),
         "diagnostics" => (Mode::Diagnostics, Launch::Diagnostics { file: false }),
         "diagnostics-file" => (Mode::Diagnostics, Launch::Diagnostics { file: true }),
+        "document-symbols" => (Mode::DocSymbols, Launch::DocSymbols),
         other => return Err(Error::NotFound(format!("command {other}"))),
     };
     Ok(mapped)
@@ -328,8 +333,9 @@ impl VimPicker {
                 Err(e) => extra.init_error = Some(data_error(e)),
             },
             Launch::Buffers => match bridge.open_editors() {
-                // 标签页顺序即候选顺序，会话内不再触宿主
-                Ok(list) => extra.open_editors = list,
+                // MRU 排序（设计稿 §9.2）：按 editor-focused 事件记录的最近使用
+                // 顺序排、当前文件最后；表读不到 / 未授权时退回标签页顺序
+                Ok(list) => extra.open_editors = crate::mru::sort_editors(list, &crate::mru::load(&bridge)),
                 Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
             },
             Launch::Lines => match crate::editor::snapshot(inv, root) {
@@ -359,6 +365,22 @@ impl VimPicker {
                 // file 入口宿主已按文件过滤（problems(Some(path))），flatten 仍传 None
                 match bridge.problems(filter.as_deref()) {
                     Ok(list) => extra.problems = crate::problems::flatten(list, None),
+                    Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
+                }
+            }
+            Launch::DocSymbols => {
+                // 数据源只经编辑器 path（无需 editor.read）；无焦点编辑器降级
+                // init_error（与 diagnostics 文件入口同款）
+                let Some(editor) = inv.editor() else {
+                    extra.init_error = Some(data_error(SnapErr::NoEditor));
+                    return extra;
+                };
+                match project.lsp_document_symbols(&editor.path()) {
+                    // 大纲顺序 = 行号升序（宿主乱序时在此排；同行保持宿主序）
+                    Ok(mut list) => {
+                        list.sort_by_key(|s| s.location.range.start.line);
+                        extra.doc_symbols = list;
+                    }
                     Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
                 }
             }
@@ -401,6 +423,7 @@ impl VimPicker {
             Mode::Buffers => Launch::Buffers,
             Mode::Lines => Launch::Lines,
             Mode::Diagnostics => Launch::Diagnostics { file: false },
+            Mode::DocSymbols => Launch::DocSymbols,
         };
         let session = self.build_session(mode, &project, ctx, launch)?;
         self.post_initial(session, Some(project))
@@ -410,6 +433,30 @@ impl VimPicker {
 impl Plugin for VimPicker {
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         self.open_picker(id, ctx)
+    }
+
+    /// 激活：订阅编辑器焦点切换（buffers MRU 的数据来源，设计稿 §9.2）。
+    /// `events` 是可选权限：未授权时订阅失败静默——MRU 表不会更新，buffers
+    /// 退回标签页顺序，不因可选权限而挂掉插件激活。
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        let _ = host::subscribe(EventKind::EditorFocused);
+        Ok(())
+    }
+
+    /// 宿主事件批：只关心编辑器焦点切换——把聚焦文件的绝对路径记进 MRU 表
+    /// （storage 持久化，实例被回收后可重建）。写失败 / 无变化都静默。
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            if let Event::EditorFocused(Some(path)) = event {
+                // owned 句柄只被借用（bridge 存活期内）
+                let project = ctx.project();
+                let bridge = RealHost { project: project.as_ref() };
+                let mut list = crate::mru::load(&bridge);
+                if crate::mru::touch(&mut list, path) {
+                    crate::mru::save(&bridge, &list);
+                }
+            }
+        }
     }
 }
 

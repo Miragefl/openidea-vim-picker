@@ -1,6 +1,6 @@
 # openidea-vim-picker
 
-A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search popup for [OpenIDEA](https://github.com/l0ng-ai/openidea): project-wide regex grep, fuzzy file finding, open editors (buffers), current-file lines (lines), diagnostics and workspace symbols (symbols), results on the left and a live preview on the right, opened from your Vim leader mappings.
+A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search popup for [OpenIDEA](https://github.com/l0ng-ai/openidea): project-wide regex grep, fuzzy file finding, open editors (buffers), current-file lines (lines), diagnostics, workspace symbols (symbols) and current-file document symbols, results on the left and a live preview on the right, opened from your Vim leader mappings.
 
 [中文说明](README.zh-CN.md)
 
@@ -11,9 +11,10 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 - `Enter` opens the match in the editor at the match column and closes the popup; `Esc` or a click outside closes it.
 - Honours `.gitignore`; hidden files are hidden by default and toggled with `Ctrl+g`; a `filesExclude` setting adds your own globs.
 - Everything runs inside the plugin's WASM on top of OpenIDEA's built-in search — no `rg` / `fzf` binaries needed.
-- `<leader>,` — **buffers**: your open editors in tab order; unsaved ones are marked `●`, the active one is marked "current"; the preview uses the editor's live content; `Enter` switches to it without moving the cursor.
+- `<leader>,` — **buffers**: your open editors ordered by most recent use (recently focused files first, the current file last); unsaved ones are marked `●`, the active one is marked "current"; the preview uses the editor's live content; `Enter` switches to it without moving the cursor.
 - `<leader>sw` — **cursor word / selection grep**: in normal mode it takes the word under the cursor and matches whole words (the footer shows "whole word"); in visual mode it prefills the selected text and searches it with the grep rules (as a regex when meta-characters are present); the prefilled query stays editable.
 - `<leader>sb` — **lines**: fuzzy search over the lines of the current file; `Enter` jumps to the first match column on that line.
+- `<leader>ss` — **document symbols**: the classes / functions / methods of the current file (the language server outline); an empty query lists them all and typing filters by name, each row shows its line number; `Enter` jumps to the definition.
 - `<leader>sd` / `<leader>sD` — **diagnostics**: workspace / current-file Problems, sorted by error > warning > info > hint, then by path and line.
 - `<leader>sS` — **symbols**: fuzzy search over the workspace symbols from the host's index.
 - `<leader>sR` — **resume**: reopens the popup you just closed exactly as it was (mode, query, results, active row).
@@ -30,19 +31,19 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 
 1. Download `viscum.picker-<version>.oiplugin` from [Releases](https://github.com/Miragefl/openidea-vim-picker/releases).
 2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → pick the `.oiplugin` → accept. The package is unsigned, so the install page says so.
-3. Grant the required `project.read` and `storage` capabilities plus the optional `editor.read` (declining the optional one keeps grep, files and current-file diagnostics working; buffers, lines and cursor-word grep will ask for the grant) → **Reload**, then add the mappings below. Upgrading from 0.1.0 to 0.2.0, the IDE asks once about the new optional capability.
+3. Grant the required `project.read` and `storage` capabilities plus the optional `editor.read`, `code.semantics` and `events` (declining the optional ones keeps grep, files and current-file diagnostics working; buffers, lines and cursor-word grep will ask for `editor.read`, document symbols ask for `code.semantics`, and `events` records the most-recently-used order for buffers) → **Reload**, then add the mappings below. Upgrading from 0.1.0 to 0.2.0, the IDE asks once about the new optional capability.
 
 ### From source
 
 ```sh
 git clone https://github.com/Miragefl/openidea-vim-picker
 cd openidea-vim-picker
-cargo test                # optional: 153 tests against the SDK's mock host
+cargo test                # optional: 197 tests against the SDK's mock host
 openidea-plugin build     # → dist/plugin.wasm
 openidea-plugin link      # load this folder in the IDE
 ```
 
-In OpenIDEA: **Settings › Plugins** → enable *Vim Picker* → grant the required `project.read` and `storage` capabilities plus the optional `editor.read` → **Reload**.
+In OpenIDEA: **Settings › Plugins** → enable *Vim Picker* → grant the required `project.read` and `storage` capabilities plus the optional `editor.read`, `code.semantics` and `events` → **Reload**.
 
 Add the mappings to `~/.openideavimrc` (or `~/.ideavimrc`):
 
@@ -54,13 +55,14 @@ nnoremap <leader>,        <Action>(plugin.viscum.picker.buffers)    " open edito
 nnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " grep cursor word (whole word)
 xnoremap <leader>sw       <Action>(plugin.viscum.picker.grep-word)  " grep selection
 nnoremap <leader>sb       <Action>(plugin.viscum.picker.lines)      " current file lines
+nnoremap <leader>ss       <Action>(plugin.viscum.picker.document-symbols) " document symbols
 nnoremap <leader>sd       <Action>(plugin.viscum.picker.diagnostics)     " workspace diagnostics
 nnoremap <leader>sD       <Action>(plugin.viscum.picker.diagnostics-file) " current-file diagnostics
 nnoremap <leader>sS       <Action>(plugin.viscum.picker.symbols)    " workspace symbols
 nnoremap <leader>sR       <Action>(plugin.viscum.picker.resume)     " resume last popup
 ```
 
-`:source ~/.openideavimrc` or restart. The mappings fire while an editor has focus; from anywhere else use Find Action → *Vim Picker: Grep* / *Files* / *Grep Word* / *Buffers* / *Buffer Lines* / *Diagnostics* / *Buffer Diagnostics* / *Symbols* / *Resume*.
+`:source ~/.openideavimrc` or restart. The mappings fire while an editor has focus; from anywhere else use Find Action → *Vim Picker: Grep* / *Files* / *Grep Word* / *Buffers* / *Buffer Lines* / *Document Symbols* / *Diagnostics* / *Buffer Diagnostics* / *Symbols* / *Resume*.
 
 ## Keys (inside the popup)
 
@@ -105,6 +107,7 @@ src/lib.rs                Plugin + Views: commands open the popup, page messages
 src/session.rs            session state machine (query / mode / hidden / cursor / open)
 src/editor.rs             editor snapshot, cursor-word / selection pure functions
 src/history.rs            per-mode query history
+src/mru.rs                most-recently-used order for buffers (editor-focused events → storage)
 src/problems.rs           diagnostics flattening and sorting
 src/search.rs             regex compile (smart case), grep filtering, nucleo fuzzy ranking
 src/preview.rs            preview windowing, highlight, LRU cache

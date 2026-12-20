@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 /// 弹窗模式：grep 全文正则 / files 文件名模糊 / buffers 已打开缓冲 / lines
-/// 当前文件行 / diagnostics 问题列表 / symbols 项目符号（Telescope 六模式）。
+/// 当前文件行 / diagnostics 问题列表 / symbols 项目符号 / docsymbols 当前
+/// 文件符号（Telescope 七模式）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -15,7 +16,7 @@ pub enum Mode {
     Grep,
     /// 文件名模糊匹配。
     Files,
-    /// 已打开编辑器（缓冲）列表。
+    /// 已打开编辑器（缓冲）列表（按最近使用排序，当前文件最后）。
     Buffers,
     /// 当前编辑器内的行跳转。
     Lines,
@@ -23,6 +24,8 @@ pub enum Mode {
     Diagnostics,
     /// 项目符号模糊搜索（宿主内存索引）。
     Symbols,
+    /// 当前文件的类 / 函数 / 方法等结构（语言服务器文档符号）。
+    DocSymbols,
 }
 
 /// 诊断入口的范围（`init.scope` 下发）：工作区 / 当前文件两个入口的页面
@@ -263,11 +266,12 @@ mod tests {
 
     #[test]
     fn mode_new_variants_roundtrip_lowercase() {
-        // 六模式 JSON 名全小写（Buffers/Lines/Diagnostics/Symbols 新增）
+        // 七模式 JSON 名全小写（Buffers/Lines/Diagnostics/Symbols/DocSymbols 新增）
         assert_eq!(serde_json::to_string(&Mode::Buffers).unwrap(), r#""buffers""#);
         assert_eq!(serde_json::to_string(&Mode::Lines).unwrap(), r#""lines""#);
         assert_eq!(serde_json::to_string(&Mode::Diagnostics).unwrap(), r#""diagnostics""#);
         assert_eq!(serde_json::to_string(&Mode::Symbols).unwrap(), r#""symbols""#);
+        assert_eq!(serde_json::to_string(&Mode::DocSymbols).unwrap(), r#""docsymbols""#);
         // 往返：解码回同一变体
         assert_eq!(Inbound::decode(r#"{"t":"mode","mode":"buffers"}"#), Some(Inbound::Mode { mode: Mode::Buffers }));
         assert_eq!(
@@ -276,6 +280,11 @@ mod tests {
         );
         assert_eq!(Inbound::decode(r#"{"t":"ready","mode":"symbols"}"#), Some(Inbound::Ready { mode: Some(Mode::Symbols) }));
         assert_eq!(Inbound::decode(r#"{"t":"ready","mode":"lines"}"#), Some(Inbound::Ready { mode: Some(Mode::Lines) }));
+        assert_eq!(
+            Inbound::decode(r#"{"t":"ready","mode":"docsymbols"}"#),
+            Some(Inbound::Ready { mode: Some(Mode::DocSymbols) })
+        );
+        assert_eq!(Inbound::decode(r#"{"t":"mode","mode":"docsymbols"}"#), Some(Inbound::Mode { mode: Mode::DocSymbols }));
     }
 
     #[test]
