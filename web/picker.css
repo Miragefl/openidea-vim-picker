@@ -45,6 +45,19 @@ body {
   background: var(--openidea-bg, transparent);
 }
 
+/* ---- 标题行：粗体模式名 + 弱化说明（宿主弹窗标题来自清单，模式说明做在
+   页面内）。字号 / 字体继承 body（--openidea-font-size），em 间距随字号缩放 ---- */
+#headline {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  padding: 0 2px 2px; /* 底部留一点间距，不与输入框贴死 */
+}
+/* 标题：稍粗、正常前景色 */
+#hl-title { font-weight: 600; color: var(--openidea-fg, CanvasText); }
+/* 说明：弱化色，与标题间留 0.75em（em 相对继承字号） */
+#hl-desc { color: var(--openidea-fg-muted, GrayText); margin-left: 0.75em; }
+
 /* ---- 顶部输入框：宿主字段控件的外观与尺寸 ---- */
 #query {
   flex: none;
@@ -295,7 +308,7 @@ body {
 }
 #help dd { margin: 0; min-width: 0; }
 
-/* ---- 页脚：模式 / 条数 / 截断提示 / 隐藏文件状态 / 整词 / 附注 / 错误槽位 ---- */
+/* ---- 页脚：条数 / 截断提示 / 隐藏文件状态 / 附注 / 错误槽位 ---- */
 #status {
   flex: none;
   display: flex;
@@ -307,10 +320,7 @@ body {
   color: var(--openidea-fg-muted);
   font-size: 0.92em;
 }
-#st-mode { color: var(--openidea-fg-muted, inherit); }
 #st-more { color: var(--openidea-warning, #c98a1b); }
-/* 整词匹配标记（wholeWord 为真才显示） */
-#st-ww { color: var(--openidea-fg-muted, inherit); }
 /* results 附注（如"文件过大，仅搜索前 50000 行"） */
 #st-note { color: var(--openidea-warning, #c98a1b); }
 /* 错误槽位红字：有结果行时错误不藏列表，改放这里（下一条 results 清除） */

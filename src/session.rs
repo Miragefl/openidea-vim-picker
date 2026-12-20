@@ -13,7 +13,7 @@ use openidea_plugin::{Error, FileStat, LogLevel, TextQuery, TextSearch, host};
 use regex::Regex;
 
 use crate::preview::{PreviewCache, split_lines, window, highlight_all};
-use crate::proto::{Inbound, Item, Mode, Outbound, PreviewHl, Tone};
+use crate::proto::{Inbound, Item, Mode, Outbound, PreviewHl, Scope, Tone};
 use crate::search::{self, regex_hl, rel_to_root};
 use crate::settings::Settings;
 
@@ -108,6 +108,8 @@ pub struct SessionExtra {
     pub open_editors: Vec<openidea_plugin::OpenEditor>,
     /// 扁平化后的项目诊断（diagnostics 模式候选）。
     pub problems: Vec<crate::problems::FlatProblem>,
+    /// 诊断入口范围（init.scope 下发；文件入口为 File，页面标题说明随之变化）。
+    pub scope: Scope,
     /// 整词匹配开关初值（init.wholeWord 下发）。
     pub whole_word: bool,
     /// 预填查询（光标词 / 选区摘要；`None`：输入框置空）。
@@ -125,6 +127,7 @@ impl Default for SessionExtra {
             editor: None,
             open_editors: Vec::new(),
             problems: Vec::new(),
+            scope: Scope::Project,
             whole_word: false,
             prefill: None,
             history: Vec::new(),
@@ -193,6 +196,8 @@ pub struct Session {
     pub open_editors: Vec<openidea_plugin::OpenEditor>,
     /// 扁平化后的项目诊断（diagnostics 模式候选）。
     pub problems: Vec<crate::problems::FlatProblem>,
+    /// 诊断入口范围（init.scope 下发，会话内不改动）。
+    pub scope: Scope,
     /// 整词匹配开关（init.wholeWord 下发）。
     pub whole_word: bool,
     /// 预填查询（init.q 下发；建会话后不改动）。
@@ -257,6 +262,7 @@ impl Session {
             editor: extra.editor,
             open_editors: extra.open_editors,
             problems: extra.problems,
+            scope: extra.scope,
             whole_word: extra.whole_word,
             prefill: extra.prefill,
             history: extra.history,
@@ -327,6 +333,7 @@ impl Session {
                 .and_then(|id| items.iter().position(|i| &i.id == id));
             let init = Outbound::Init {
                 mode: self.mode,
+                scope: self.scope,
                 show_hidden: self.show_hidden,
                 split: read_split(bridge),
                 files_truncated: self.files_truncated,
@@ -341,6 +348,7 @@ impl Session {
         }
         let mut out = vec![Outbound::Init {
             mode: self.mode,
+            scope: self.scope,
             show_hidden: self.show_hidden,
             split: read_split(bridge),
             files_truncated: self.files_truncated,
@@ -1306,6 +1314,12 @@ mod tests {
     /// 并行测试互不影响。走宿主成功路径（会写日志）的测试都需要。
     fn mock_host() -> openidea_plugin::mock::MockHost {
         openidea_plugin::mock::MockHost::install()
+    }
+
+    #[test]
+    fn session_extra_default_scope_is_project() {
+        // SessionExtra 缺省 scope = Project（工作区入口的 init 不带 scope 键）
+        assert_eq!(SessionExtra::default().scope, Scope::Project);
     }
 
     #[test]

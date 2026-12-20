@@ -7,6 +7,10 @@
     <link rel="stylesheet" href="picker.css" />
   </head>
   <body>
+    <!-- 标题行：粗体模式名 + 弱化说明（宿主弹窗标题来自清单、页面改不了，
+         模式说明做在页面内）；文案由 picker.js 按模式与 init.scope 渲染 -->
+    <header id="headline"><strong id="hl-title"></strong><span id="hl-desc"></span></header>
+
     <!-- 顶部输入框：autofocus 让宿主把首个按键直达输入框（README Dialogs 的弹窗约束） -->
     <input id="query" type="text" autofocus spellcheck="false" autocomplete="off" placeholder="输入正则开始搜索" />
 
@@ -30,14 +34,11 @@
       </section>
     </main>
 
-    <!-- 页脚一行：当前模式 / 结果条数 / 截断提示 / 隐藏文件状态 / 整词 / 附注 /
-         错误槽位（红字） -->
+    <!-- 页脚一行：结果条数 / 截断提示 / 隐藏文件状态 / 附注 / 错误槽位（红字） -->
     <footer id="status">
-      <span id="st-mode">grep</span>
       <span id="st-count"></span>
       <span id="st-more"></span>
       <span id="st-hidden"></span>
-      <span id="st-ww"></span>
       <span id="st-note"></span>
       <span id="st-err"></span>
     </footer>

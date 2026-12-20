@@ -27,8 +27,18 @@
     diagnostics: "输入消息或路径过滤",
     symbols: "输入符号名",
   };
-  // 页脚模式标签（buffers/lines 等用中文短词，与命令名区分）
-  const MODE_LABEL = { grep: "grep", files: "files", buffers: "buffers", lines: "行", diagnostics: "诊断", symbols: "符号" };
+  // 标题行文案（输入框上方）：按模式给出 { title, desc }；grep 的 wholeWord
+  // 与 diagnostics 的 scope（DIAG_FILE_DESC）是变体，renderHeadline 里拼
+  const HEADLINE = {
+    grep: { title: "全文搜索", desc: "在项目所有文件里按正则查找，Enter 打开匹配位置" },
+    files: { title: "查找文件", desc: "按文件名模糊匹配，Enter 打开文件" },
+    buffers: { title: "已打开编辑器", desc: "在当前打开的编辑器间切换，Enter 切过去、光标不动" },
+    lines: { title: "当前文件行", desc: "在当前文件里按行模糊查找，Enter 跳到该行" },
+    diagnostics: { title: "诊断", desc: "列出项目里的问题，Enter 跳到位置" },
+    symbols: { title: "符号", desc: "在项目索引里按名称搜符号，Enter 跳到定义" },
+  };
+  // diagnostics 文件入口（init.scope="file"）的说明变体
+  const DIAG_FILE_DESC = "列出当前文件里的问题，Enter 跳到位置";
   // Tab / Ctrl+g 只在这两个模式生效（其余模式拦下按键但不做任何事）
   const SPECIAL_MODES = new Set(["grep", "files"]);
   // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示；dt 列最宽 15em，键串过长要缩写避免折行）
@@ -55,7 +65,8 @@
   const state = {
     mode: "grep",       // 当前模式："grep" | "files" | "buffers" | "lines" | "diagnostics" | "symbols"
     showHidden: false,  // 隐藏文件开关（本地镜像；Ctrl+g 翻转并发 hidden 消息，仅 grep/files）
-    wholeWord: false,   // 整词匹配开关（init 推来；页脚"整词"提示）
+    wholeWord: false,   // 整词匹配开关（init 推来；标题行「· 整词」后缀）
+    scope: "project",   // 诊断入口范围："project" | "file"（init 推来；标题行说明变体）
     history: [],        // 当前模式的查询历史（init 推来，最新在末尾）
     histIndex: null,    // 历史翻看当前位置；null = 不在翻看（输入框是自己的草稿）
     preCycle: null,     // 进入历史翻看前的输入框文本（Ctrl+↓ 翻回最新时恢复）
@@ -86,11 +97,11 @@
   const splitter = $("splitter");
   const previewEl = $("preview");
   const previewStatus = $("preview-status");
-  const stMode = $("st-mode");
+  const hlTitle = $("hl-title"); // 标题行粗体模式名（模式说明，页面内渲染）
+  const hlDesc = $("hl-desc");   // 标题行弱化说明
   const stCount = $("st-count");
   const stMore = $("st-more");
   const stHidden = $("st-hidden");
-  const stWw = $("st-ww");    // 整词标记（wholeWord 为真才显示）
   const stNote = $("st-note"); // 页脚附注（results.note，warning 色）
   const stErr = $("st-err"); // 页脚错误槽位（红字）：有结果行时 error 不藏列表
   const helpEl = $("help");  // 帮助浮层（Ctrl+/ 切换，hidden 属性控制）
@@ -337,6 +348,19 @@
 
   /* ---------- 页脚 ---------- */
 
+  // 标题行：粗体模式名 + 弱化说明（弹窗用途的页面内说明，宿主弹窗标题来自
+  // 清单改不了）；grep 开整词在标题后拼「· 整词」，diagnostics 按 init.scope
+  // 换说明（工作区 / 当前文件两个入口）
+  function renderHeadline() {
+    const head = HEADLINE[state.mode] || HEADLINE.grep;
+    hlTitle.textContent = state.mode === "grep" && state.wholeWord
+      ? head.title + " · 整词"
+      : head.title;
+    hlDesc.textContent = state.mode === "diagnostics" && state.scope === "file"
+      ? DIAG_FILE_DESC
+      : head.desc;
+  }
+
   // 空列表文案（onInit 空态与 results 空列表共用）：有输入却无匹配 → 无匹配；
   // 无输入 → 模式引导语（diagnostics 无输入即"没有问题"，显示"无诊断"）
   function emptyListText() {
@@ -344,9 +368,9 @@
     return state.mode === "diagnostics" ? "无诊断" : PLACEHOLDER[state.mode];
   }
 
-  // 页脚一行：模式、条数、截断提示、隐藏文件状态、整词、附注、错误（任一状态变化后调用）
+  // 页脚一行：条数、截断提示、隐藏文件状态、附注（任一状态变化后调用）；
+  // 标题行在此一并刷新——init / Tab 切模式 / hidden 回显都会走到
   function updateFooter() {
-    stMode.textContent = MODE_LABEL[state.mode] || state.mode;
     stCount.textContent = state.items.length > 0 ? state.items.length + " 条" : "";
     // 截断提示两种来源：结果被 maxResults 截断（各模式通用），或 find_files
     // 达上限（filesTruncated——只在 grep / files 显示，其余模式不建文件索引，
@@ -358,8 +382,8 @@
         ? "文件列表已截断"
         : "";
     stHidden.textContent = special && state.showHidden ? "含隐藏文件" : "";
-    stWw.textContent = state.wholeWord ? "整词" : "";
     stNote.textContent = state.note;
+    renderHeadline();
   }
 
   // 占位文案随模式
@@ -560,16 +584,18 @@
     });
   }
 
-  // init：设置模式 / 隐藏开关 / 分栏比例 / filesTruncated / 预填 q / 整词 /
-  // 历史，并按 resume 与否决定是否重发当前查询。可重入（弹窗已开时再运行
+  // init：设置模式 / 隐藏开关 / 诊断范围 / 分栏比例 / filesTruncated / 预填 q /
+  // 整词 / 历史，并按 resume 与否决定是否重发当前查询。可重入（弹窗已开时再运行
   // 命令，Rust 不 reveal 直接重发 init，设计稿 §8）：重置本地状态——seq 不
   // 回退（保持单调递增，旧 results 仍按过期丢弃），列表、活动行、预览全清。
   function onInit(msg) {
     // 模式白名单：六模式之外的一律按 grep（防脏数据走丢 placeholder 等映射）
-    state.mode = Object.prototype.hasOwnProperty.call(MODE_LABEL, msg.mode) ? msg.mode : "grep";
+    state.mode = Object.prototype.hasOwnProperty.call(PLACEHOLDER, msg.mode) ? msg.mode : "grep";
     state.showHidden = msg.showHidden === true;
     state.filesTruncated = msg.filesTruncated === true;
     state.wholeWord = msg.wholeWord === true;
+    // 诊断入口范围（init.scope）：仅 "file" 有别于缺省，其余一律按工作区入口
+    state.scope = msg.scope === "file" ? "file" : "project";
     state.history = Array.isArray(msg.history) ? msg.history : [];
     state.histIndex = null; // 历史翻看复位：当前输入是新会话的草稿
     state.preCycle = null;

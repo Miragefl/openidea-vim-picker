@@ -25,6 +25,25 @@ pub enum Mode {
     Symbols,
 }
 
+/// 诊断入口的范围（`init.scope` 下发）：工作区 / 当前文件两个入口的页面
+/// 标题说明不同。只影响页面文案；project 不序列化（wire 与旧页面兼容）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// 工作区入口（缺省；不序列化）。
+    #[default]
+    Project,
+    /// 当前文件入口（`diagnostics-file` 命令）。
+    File,
+}
+
+impl Scope {
+    /// true：工作区入口（`init` 不带 `scope` 键）。
+    pub fn is_project(&self) -> bool {
+        matches!(self, Scope::Project)
+    }
+}
+
 /// 结果行的语气标签（diagnostics 模式按 severity 着色；与宿主 [`openidea_plugin::Severity`] 对齐）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -146,6 +165,10 @@ pub enum Outbound {
     Init {
         /// 初始模式。
         mode: Mode,
+        /// 诊断入口范围（页面标题说明变体）；project 不序列化（wire 与旧页面兼容），
+        /// file 才输出 `"scope":"file"`。
+        #[serde(default, skip_serializing_if = "Scope::is_project")]
+        scope: Scope,
         /// 隐藏文件开关初始值（来自设置）。
         show_hidden: bool,
         /// 左栏占比（storage 记忆值；缺失或非法回 0.4）。
@@ -308,6 +331,7 @@ mod tests {
             show_hidden: false,
             split: 0.4,
             files_truncated: false,
+            scope: Scope::Project,
             q: None,
             whole_word: false,
             history: Vec::new(),
@@ -320,6 +344,49 @@ mod tests {
         assert!(json.contains("\"wholeWord\":false"), "wholeWord 始终序列化，实际 {json}");
         assert!(json.contains("\"history\":[]"), "history 始终序列化，实际 {json}");
         assert!(json.contains("\"resume\":false"), "resume 始终序列化，实际 {json}");
+    }
+
+    #[test]
+    fn init_scope_defaults_to_project_and_serializes_only_for_file() {
+        // scope：旧 init JSON（无 scope）解码为缺省 Project（wire 兼容旧页面）
+        let init: Outbound = serde_json::from_str(
+            r#"{"t":"init","mode":"diagnostics","showHidden":false,"split":0.4,"filesTruncated":false}"#,
+        )
+        .unwrap();
+        let Outbound::Init { scope, .. } = init else {
+            panic!("应解出 init，实际 {init:?}");
+        };
+        assert_eq!(scope, Scope::Project);
+        let plain = Outbound::Init {
+            mode: Mode::Diagnostics,
+            show_hidden: false,
+            split: 0.4,
+            files_truncated: false,
+            scope: Scope::Project,
+            q: None,
+            whole_word: false,
+            history: Vec::new(),
+            resume: false,
+            active: None,
+        };
+        // project：不序列化 scope 键（wire 与旧页面完全一致）
+        let json = Outbound::encode(&plain);
+        assert!(!json.contains("scope"), "scope=project 不序列化，实际 {json}");
+        // file：输出 "scope":"file"
+        let file = Outbound::Init {
+            mode: Mode::Diagnostics,
+            show_hidden: false,
+            split: 0.4,
+            files_truncated: false,
+            scope: Scope::File,
+            q: None,
+            whole_word: false,
+            history: Vec::new(),
+            resume: false,
+            active: None,
+        };
+        let json = Outbound::encode(&file);
+        assert!(json.contains(r#""scope":"file""#), "scope=file 序列化，实际 {json}");
     }
 
     #[test]

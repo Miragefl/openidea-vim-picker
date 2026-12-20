@@ -14,7 +14,7 @@ use std::rc::Rc;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::views::{ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Location, LogLevel, Plugin, Position, Range, TextMatch, TextQuery, TextSearch};
-use openidea_vim_picker::proto::{Inbound, Item, Mode, Outbound, PreviewHl};
+use openidea_vim_picker::proto::{Inbound, Item, Mode, Outbound, PreviewHl, Scope};
 use openidea_vim_picker::settings::{CaseMode, Settings};
 use openidea_vim_picker::VimPicker;
 
@@ -598,7 +598,7 @@ fn protocol_serde_roundtrip() {
 
     // 出站：每条可序列化且含正确的 "t"
     let tags: Vec<(Outbound, &str)> = vec![
-        (Outbound::Init { mode: Mode::Grep, show_hidden: false, split: 0.4, files_truncated: false, q: None, whole_word: false, history: Vec::new(), resume: false, active: None }, "init"),
+        (Outbound::Init { mode: Mode::Grep, scope: Scope::Project, show_hidden: false, split: 0.4, files_truncated: false, q: None, whole_word: false, history: Vec::new(), resume: false, active: None }, "init"),
         (Outbound::Busy { on: true }, "busy"),
         (
             Outbound::Results {
@@ -634,6 +634,7 @@ fn protocol_serde_roundtrip() {
     // 字段名 camelCase：showHidden / filesTruncated
     let json = Outbound::encode(&Outbound::Init {
         mode: Mode::Grep,
+        scope: Scope::Project,
         show_hidden: true,
         split: 0.4,
         files_truncated: true,
@@ -1126,6 +1127,91 @@ fn diagnostics_workspace_and_file_entries() {
         items.iter().map(|i| i.text.as_deref()).collect::<Vec<_>>(),
         vec![Some("warn a"), Some("info a")],
         "文件入口按 severity 排序"
+    );
+}
+
+/// init.scope 贯通：diagnostics-file → File（含无焦点编辑器早退）；
+/// diagnostics → Project 且 JSON 不含 scope 键；无会话 ready 重建 → Project；
+/// resume 一个 diagnostics-file 会话 → init 仍带 File。
+#[test]
+fn init_scope_tracks_diagnostics_entry_and_survives_resume() {
+    use openidea_vim_picker::proto::Scope;
+    // 文件入口：init.scope == File
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "x\n", &[]);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file");
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(msgs.first(), Some(Outbound::Init { scope: Scope::File, .. })),
+        "diagnostics-file 的 init.scope 应为 file，实际 {msgs:?}"
+    );
+
+    // 工作区入口：scope == Project，且 wire 上不出现 scope 键
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics");
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(msgs.first(), Some(Outbound::Init { scope: Scope::Project, .. })),
+        "diagnostics 的 init.scope 应为 project，实际 {msgs:?}"
+    );
+    assert!(
+        !mock
+            .view_messages()
+            .iter()
+            .find(|(v, _)| v == "picker")
+            .map(|(_, msg)| msg.contains("scope"))
+            .unwrap_or(true),
+        "scope=project 不序列化，实际 {:?}",
+        mock.view_messages()
+    );
+
+    // 无会话 ready{mode:"diagnostics"} 重建（看门狗重连）：退化为工作区入口 → Project
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    send(&mut plugin, &mock, r#"{"t":"ready","mode":"diagnostics"}"#);
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(
+            msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. })),
+            Some(Outbound::Init { scope: Scope::Project, .. })
+        ),
+        "ready 重建的 init.scope 应为 project，实际 {msgs:?}"
+    );
+
+    // 无焦点编辑器早退（Init + Error）：init 也带 scope == File
+    let mock = MockHost::install();
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "无焦点编辑器出 Init + Error，实际 {msgs:?}");
+    assert!(
+        matches!(&msgs[0], Outbound::Init { scope: Scope::File, .. }),
+        "早退分支的 init 也应带 scope=file，实际 {msgs:?}"
+    );
+
+    // resume 一个 diagnostics-file 会话：init 仍带 scope == File
+    let mock = MockHost::install();
+    mock.open_editor("/project/a.rs", "rust", "x\n", &[]);
+    mock.add_file("a.rs", "x\n");
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "diagnostics-file");
+    plugin
+        .handle("picker", ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &mock.invocation())
+        .unwrap();
+    plugin.run_command("resume", &mock.invocation(), None).unwrap();
+    send(&mut plugin, &mock, r#"{"t":"ready"}"#);
+    let msgs = picker_msgs(&mock);
+    assert!(
+        matches!(
+            msgs.iter().rev().find(|m| matches!(m, Outbound::Init { .. })),
+            Some(Outbound::Init { resume: true, scope: Scope::File, .. })
+        ),
+        "resume 的 init 仍带 scope=file，实际 {msgs:?}"
     );
 }
 

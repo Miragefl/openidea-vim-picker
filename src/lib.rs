@@ -17,7 +17,7 @@ use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin};
 
 use crate::editor::SnapErr;
-use proto::{Inbound, Mode, Outbound};
+use proto::{Inbound, Mode, Outbound, Scope};
 use session::{HostBridge, Session, SessionExtra, FIND_LIMIT};
 use settings::Settings;
 
@@ -338,6 +338,11 @@ impl VimPicker {
                 Err(e) => extra.init_error = Some(data_error(e)),
             },
             Launch::Diagnostics { file } => {
+                // 文件入口先标记 scope（无焦点编辑器的早退分支也要带上——页面
+                // 标题提示「当前文件」，配合聚焦指引不矛盾）
+                if file {
+                    extra.scope = Scope::File;
+                }
                 // 文件入口只取当前编辑器 path（不调 snapshot、不读文本——没有
                 // editor.read 也能列出当前文件诊断）；无焦点编辑器降级 init_error
                 let filter = if file {
