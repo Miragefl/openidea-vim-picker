@@ -4,7 +4,8 @@
 //! JSON 绝对路径数组，最新在前，超过 [`MAX`] 条丢最旧）。实例空闲会被回收，
 //! 表必须落 storage。buffers 建会话时用 [`sort_editors`] 把打开编辑器按
 //! MRU 排序、当前文件排最后（Telescope `sort_lastused`）。读写都经
-//! [`HostBridge`] 的 storage 通道，save 失败静默（顺序丢失不影响主流程）。
+//! [`HostBridge`] 的 storage 通道，save 失败静默（顺序丢失不影响主流程）；
+//! 事件批处理走 [`record_batch`]（整批一次读一次写，读失败整批不写）。
 
 use crate::session::HostBridge;
 
@@ -59,8 +60,30 @@ pub fn touch(list: &mut Vec<String>, path: &str) -> bool {
 
 /// 读 MRU 表（storage → [`parse`]）。
 /// - `bridge`: 宿主桥（storage 通道）
-pub fn load(bridge: &dyn HostBridge) -> Vec<String> {
-    parse(bridge.storage_get(KEY).ok().flatten())
+/// - 返回：`Some(表)`；`None` = storage 读取失败（IO 错误）——调用方不得
+///   回写（此刻无从得知表内容，回写会用单元素表覆盖整张 MRU）。键不存在 /
+///   非法 JSON 是 `Some(空表)`，与旧表语义一致（L1）
+pub fn load(bridge: &dyn HostBridge) -> Option<Vec<String>> {
+    bridge.storage_get(KEY).map(parse).ok()
+}
+
+/// 处理一批焦点事件路径（L1 + L2）：整批只读一次 storage；循环 [`touch`]；
+/// 任一变化才写一次。`load` 为 `None` 时整批不写（避免用单元素表覆盖整张
+/// MRU）；无变化也不写。
+/// - `bridge`: 宿主桥（storage 通道）
+/// - `paths`: 本批 `EditorFocused(Some(path))` 的路径切片
+pub fn record_batch(bridge: &dyn HostBridge, paths: &[&str]) {
+    let Some(mut list) = load(bridge) else {
+        return; // 读失败：整批不写（L1）
+    };
+    // 非短路 |=：每条路径都要过 touch（先动的路径影响后面的命中位置）
+    let mut changed = false;
+    for path in paths {
+        changed |= touch(&mut list, path);
+    }
+    if changed {
+        save(bridge, &list);
+    }
 }
 
 /// 写 MRU 表（serde_json 数组；storage_set 失败静默——顺序丢失不影响
@@ -96,14 +119,25 @@ mod tests {
     use super::*;
     use openidea_plugin::{Document, Error, FileProblems, FileStat, Range, SymbolInfo, TextQuery, TextSearch};
 
-    /// 内存 storage 假桥：验证 load / save 的键名与数据通道。
+    /// 内存 storage 假桥：验证 load / save 的键名与数据通道；
+    /// `fail_get` 注入 storage_get 失败（IO 错误路径），get / set 调用计数
+    /// 供批处理（L2）断言。
     struct MemBridge {
         storage: std::cell::RefCell<std::collections::HashMap<String, String>>,
+        /// true：storage_get 返回 Err（模拟宿主 IO 错误）。
+        fail_get: std::cell::Cell<bool>,
+        get_calls: std::cell::Cell<u32>,
+        set_calls: std::cell::Cell<u32>,
     }
 
     impl MemBridge {
         fn new() -> Self {
-            Self { storage: std::cell::RefCell::new(std::collections::HashMap::new()) }
+            Self {
+                storage: std::cell::RefCell::new(std::collections::HashMap::new()),
+                fail_get: std::cell::Cell::new(false),
+                get_calls: std::cell::Cell::new(0),
+                set_calls: std::cell::Cell::new(0),
+            }
         }
     }
 
@@ -136,9 +170,14 @@ mod tests {
             Err(Error::NotFound("mock".into()))
         }
         fn storage_get(&self, key: &str) -> Result<Option<String>, Error> {
+            self.get_calls.set(self.get_calls.get() + 1);
+            if self.fail_get.get() {
+                return Err(Error::Failed("storage io error".into()));
+            }
             Ok(self.storage.borrow().get(key).cloned())
         }
         fn storage_set(&self, key: &str, value: &str) -> Result<(), Error> {
+            self.set_calls.set(self.set_calls.get() + 1);
             self.storage.borrow_mut().insert(key.into(), value.into());
             Ok(())
         }
@@ -196,10 +235,64 @@ mod tests {
     #[test]
     fn load_and_save_roundtrip_via_storage() {
         let bridge = MemBridge::new();
-        assert_eq!(load(&bridge), Vec::<String>::new(), "未存储 → 空");
+        assert_eq!(load(&bridge), Some(Vec::<String>::new()), "未存储 → Some(空)");
         save(&bridge, &["/b".into(), "/a".into()]);
-        assert_eq!(load(&bridge), vec!["/b", "/a"]);
+        assert_eq!(load(&bridge), Some(vec!["/b".into(), "/a".into()]));
         assert_eq!(bridge.storage.borrow().get(KEY).map(String::as_str), Some(r#"["/b","/a"]"#), "键名 mru");
+    }
+
+    #[test]
+    fn load_is_err_on_read_failure_and_ok_empty_on_bad_payload() {
+        // L1：storage_get Err → Err（调用方不得回写）；键不存在 / 非法 JSON → Ok(空)
+        let bridge = MemBridge::new();
+        bridge.fail_get.set(true);
+        assert!(load(&bridge).is_none(), "读取失败 → None");
+        bridge.fail_get.set(false);
+        assert_eq!(load(&bridge), Some(Vec::<String>::new()), "键不存在 → Some(空)");
+        bridge.storage.borrow_mut().insert(KEY.into(), "not json".into());
+        assert_eq!(load(&bridge), Some(Vec::<String>::new()), "非法 JSON → Some(空)");
+    }
+
+    #[test]
+    fn record_batch_reads_once_and_saves_once_for_a_batch() {
+        // L2：一批 3 条 → get 1 次、set 1 次，表按聚焦顺序（最新在前）
+        let bridge = MemBridge::new();
+        record_batch(&bridge, &["/a", "/b", "/c"]);
+        assert_eq!(bridge.get_calls.get(), 1, "整批只读一次");
+        assert_eq!(bridge.set_calls.get(), 1, "有变化只写一次");
+        assert_eq!(load(&bridge), Some(vec!["/c".into(), "/b".into(), "/a".into()]));
+    }
+
+    #[test]
+    fn record_batch_skips_save_when_nothing_changed() {
+        let bridge = MemBridge::new();
+        record_batch(&bridge, &["/a", "/b", "/c"]);
+        assert_eq!(bridge.set_calls.get(), 1);
+        // 重复聚焦已在最前的文件：列表未动，不回写
+        record_batch(&bridge, &["/c"]);
+        assert_eq!(bridge.set_calls.get(), 1, "无变化不回写");
+    }
+
+    #[test]
+    fn record_batch_skips_write_when_storage_read_fails() {
+        // L1：读失败时整批不写——无从得知表内容，回写会用单元素表覆盖整张 MRU
+        let bridge = MemBridge::new();
+        save(&bridge, &["/old".into()]);
+        bridge.set_calls.set(0); // 预置写入不计入断言
+        bridge.fail_get.set(true);
+        record_batch(&bridge, &["/new"]);
+        assert_eq!(bridge.set_calls.get(), 0, "读失败整批不写");
+        bridge.fail_get.set(false);
+        assert_eq!(load(&bridge), Some(vec!["/old".into()]), "旧表不被覆盖");
+    }
+
+    #[test]
+    fn record_batch_ignores_empty_paths() {
+        // 空路径不进表（touch 语义）：全空路径的一批无变化、不写
+        let bridge = MemBridge::new();
+        record_batch(&bridge, &[""]);
+        assert_eq!(bridge.set_calls.get(), 0, "全空路径无变化不写");
+        assert_eq!(load(&bridge), Some(Vec::<String>::new()));
     }
 
     #[test]
@@ -219,5 +312,25 @@ mod tests {
         let sorted = sort_editors(editors, &[]);
         let paths: Vec<&str> = sorted.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["/a", "/c", "/b"]);
+    }
+
+    #[test]
+    fn sort_editors_active_missing_from_table_still_goes_last() {
+        // active 不在 MRU 表中：表内的按下标排前，active（无记录）仍移到末尾
+        let editors = vec![ed("/a", true), ed("/b", false), ed("/c", false)];
+        let sorted = sort_editors(editors, &["/c".into(), "/b".into()]);
+        let paths: Vec<&str> = sorted.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["/c", "/b", "/a"], "表内在前，active（无记录）最后");
+    }
+
+    #[test]
+    fn sort_editors_ignores_table_paths_outside_open_editors() {
+        // 表含根外 / 其它项目路径：与打开编辑器不命中（usize::MAX 键），只影响
+        // 命中条目的相对序，其余保持标签页序；active 仍最后
+        let editors = vec![ed("/p/a", false), ed("/p/b", true), ed("/p/c", false)];
+        let mru = vec!["/other/z.rs".into(), "/outside.rs".into(), "/p/c".into()];
+        let sorted = sort_editors(editors, &mru);
+        let paths: Vec<&str> = sorted.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["/p/c", "/p/a", "/p/b"], "未命中路径不影响稳定排序，active 最后");
     }
 }

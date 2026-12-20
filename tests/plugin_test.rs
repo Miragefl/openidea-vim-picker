@@ -1652,6 +1652,42 @@ fn buffers_after_focus_events_still_lists_focused_editor() {
     assert_eq!(items[0].flag.as_deref(), Some("当前"));
 }
 
+/// L1：storage 读取失败（撤 storage 能力 → storage_get Err）时事件批静默
+/// 降级——不 panic、storage 无 mru 键（精确的「不回写」由 mru.rs 的
+/// MemBridge 单测覆盖，Mock 无法注入能力正常时的 IO 错误）。
+#[test]
+fn focus_events_degrade_silently_when_storage_read_fails() {
+    let mock = MockHost::install().with_capabilities(&["project.read"]);
+    let mut plugin = VimPicker::default();
+    deliver(&mut plugin, &mock, &[openidea_plugin::Event::EditorFocused(Some("/project/a.rs".into()))]);
+    assert!(
+        !mock.storage().contains_key("mru"),
+        "读失败整批不写，实际 {:?}",
+        mock.storage()
+    );
+}
+
+/// L2 + 无项目：一批多条事件整批一次读一次写（storage 只留最后聚合结果）；
+/// `ctx.project()` 为 None 时 storage 通道照常可用（host.wit 的 storage 无
+/// 窗口要求）。
+#[test]
+fn focus_batch_writes_once_and_works_without_project() {
+    let mock = MockHost::install();
+    let mut plugin = VimPicker::default();
+    // 先撤掉项目：invocation 无 project，storage 仍应可读写
+    mock.set_project_root(None);
+    deliver(&mut plugin, &mock, &[
+        openidea_plugin::Event::EditorFocused(Some("/project/a.rs".into())),
+        openidea_plugin::Event::EditorFocused(Some("/project/b.rs".into())),
+        openidea_plugin::Event::EditorFocused(Some("/project/c.rs".into())),
+    ]);
+    assert_eq!(
+        mock.storage().get("mru").map(String::as_str),
+        Some(r#"["/project/c.rs","/project/b.rs","/project/a.rs"]"#),
+        "无项目下一批 3 条仍按序入表"
+    );
+}
+
 // ---- 第二档：文档符号（document-symbols 命令） ----
 
 /// 构造一条 SymbolInfo（挂在 /project 下的绝对路径）。
@@ -1735,6 +1771,26 @@ fn document_symbols_denied_semantics_degrades_with_init_error() {
         matches!(&msgs[1], Outbound::Error { msg } if msg.contains("需要授权 code.semantics")),
         "实际 {msgs:?}"
     );
+}
+
+/// M1：受限模式（未信任项目）下文档符号报「受限模式」文案而非授权指引——
+/// 宿主回 `Denied("project is not trusted")`（非能力 id 载荷），引导用户去
+/// Settings 找不存在的权限是误导。
+#[test]
+fn document_symbols_in_restricted_mode_reports_trust_hint() {
+    let mock = MockHost::install();
+    mock.set_restricted(true);
+    mock.open_editor("/project/a.rs", "rust", "fn a() {}\n", &[]);
+    let mut plugin = VimPicker::default();
+    open_with(&mut plugin, &mock, "document-symbols");
+    let msgs = picker_msgs(&mock);
+    assert_eq!(msgs.len(), 2, "Init + Error，实际 {msgs:?}");
+    let Some(Outbound::Error { msg }) = msgs.last() else {
+        panic!("应有 Error，实际 {msgs:?}");
+    };
+    assert!(msg.contains("受限模式"), "应提示受限模式，实际 {msg:?}");
+    assert!(msg.contains("信任项目"), "应提示信任项目，实际 {msg:?}");
+    assert!(!msg.contains("Settings › Plugins"), "受限模式不是权限问题，不得给授权指引，实际 {msg:?}");
 }
 
 #[test]

@@ -43,7 +43,7 @@
   const DIAG_FILE_DESC = "列出当前文件里的问题，Enter 跳到位置";
   // Tab / Ctrl+g 只在这两个模式生效（其余模式拦下按键但不做任何事）
   const SPECIAL_MODES = new Set(["grep", "files"]);
-  // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示；dt 列最宽 15em，键串过长要缩写避免折行）
+  // 帮助浮层键位表（Ctrl+/ 打开；第三项为 true 的行仅 grep/files 显示；dt 列最宽 18em，键串过长要缩写避免折行）
   const KEYS = [
     ["Ctrl+j / Ctrl+k、↑ / ↓", "列表移动（循环）"],
     ["Enter", "打开"],
@@ -100,6 +100,7 @@
     inFlightSince: null, // 置 inFlight 时的 performance.now()；看门狗超时判定用（§4.1.1）
     pendingText: null,  // 在途时到点的防抖文本；响应到达后立即补发（null = 无积压）
     lastSent: null,     // 最近一次实际发出的查询文本（补发去重用）
+    helpKey: null,      // 帮助浮层上次渲染的内容键（mode|wholeWord|scope，L4）
   };
 
   /* ---------- DOM 引用 ---------- */
@@ -380,9 +381,11 @@
   }
 
   // 空列表文案（onInit 空态与 results 空列表共用）：有输入却无匹配 → 无匹配；
-  // 无输入 → 模式引导语（diagnostics 无输入即"没有问题"，显示"无诊断"）
+  // 无输入 → 模式引导语（diagnostics 无输入即"没有问题"，显示"无诊断"；
+  // docsymbols 无法区分「无符号」与「语言服务器未就绪」，给可操作的提示）
   function emptyListText() {
     if (input.value !== "") return "无匹配";
+    if (state.mode === "docsymbols") return "没有找到符号（语言服务器可能未就绪，稍后重试）";
     return state.mode === "diagnostics" ? "无诊断" : PLACEHOLDER[state.mode];
   }
 
@@ -402,8 +405,9 @@
     stHidden.textContent = special && state.showHidden ? "含隐藏文件" : "";
     stNote.textContent = state.note;
     renderHeadline();
-    // 浮层可见时跟着重渲染：「当前」入口标记随 Tab 切模式 / 新 init 变化
-    if (!helpEl.hidden) renderHelp();
+    // 浮层可见且内容键变化才重渲染（L4）：results / hidden 回显不重建浮层
+    //（内容溢出时整体重建会重置滚动位置）
+    if (!helpEl.hidden && state.helpKey !== helpKeyOf()) renderHelp();
   }
 
   // 占位文案随模式
@@ -568,6 +572,12 @@
     return state.mode;
   }
 
+  // 浮层内容的渲染键（L4）：「当前」入口标记只依赖模式 / 整词 / scope 三者，
+  // 键未变就不重建浮层
+  function helpKeyOf() {
+    return state.mode + "|" + state.wholeWord + "|" + state.scope;
+  }
+
   // 重建键位表：分两段——「弹窗内键位」按当前模式过滤（第三项为 true 的行仅
   // grep/files），「模式入口」固定 10 条 leader 键并给当前模式标「当前」。全程
   // textContent 渲染（帮助文案是常量，但规则不破——不用 innerHTML）
@@ -612,12 +622,13 @@
     }
     frag.appendChild(entries);
     helpEl.replaceChildren(frag);
+    state.helpKey = helpKeyOf(); // 记录渲染键（updateFooter 按需重渲染的依据）
   }
 
   // Ctrl+/：帮助浮层开关（打开浮层时列表仍可见；浮层开着时 Esc 先关浮层）
   function toggleHelp() {
     if (helpEl.hidden) {
-      renderHelp();
+      renderHelp(); // 打开时强制渲染（含最新键）
       showHelp();
     } else {
       helpEl.hidden = true;

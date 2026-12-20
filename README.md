@@ -31,7 +31,7 @@ A [Telescope](https://github.com/nvim-telescope/telescope.nvim)-style search pop
 
 1. Download `viscum.picker-<version>.oiplugin` from [Releases](https://github.com/Miragefl/openidea-vim-picker/releases).
 2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → pick the `.oiplugin` → accept. The package is unsigned, so the install page says so.
-3. Grant the required `project.read` and `storage` capabilities plus the optional `editor.read`, `code.semantics` and `events` (declining the optional ones keeps grep, files and current-file diagnostics working; buffers, lines and cursor-word grep will ask for `editor.read`, document symbols ask for `code.semantics`, and `events` records the most-recently-used order for buffers) → **Reload**, then add the mappings below. Upgrading from 0.1.0 to 0.2.0, the IDE asks once about the new optional capability.
+3. Grant the required `project.read` and `storage` capabilities plus the optional `editor.read`, `code.semantics` and `events` (declining the optional ones keeps grep, files and current-file diagnostics working; buffers, lines and cursor-word grep will ask for `editor.read`, document symbols ask for `code.semantics`, and `events` records the most-recently-used order for buffers) → **Reload**, then add the mappings below. Upgrading from 0.1.0 to 0.2.0, the IDE asks about the three new optional capabilities one by one.
 
 ### From source
 

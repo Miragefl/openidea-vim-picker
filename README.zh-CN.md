@@ -31,7 +31,8 @@
 
 1. 在 [Releases](https://github.com/Miragefl/openidea-vim-picker/releases) 下载 `viscum.picker-<版本>.oiplugin`。
 2. OpenIDEA → **Settings › Plugins → Install Plugin from Package File…** → 选那个 `.oiplugin` → 接受。包未签名，安装页会提示。
-3. 授权时会有必需的 `project.read`、`storage` 与可选的 `editor.read`、`code.semantics`、`events`（拒绝可选权限时 grep / files / diagnostics-file 仍可用；buffers / lines / 光标词 grep 会提示授权 `editor.read`，文档符号提示授权 `code.semantics`，`events` 用于记录 buffers 的最近使用顺序）→ **Reload**，然后加下面的映射。从 0.1.0 升级到 0.2.0 时 IDE 会就新的可选权限询问一次。
+3. 授权时会有必需的 `project.read`、`storage` 与可选的 `editor.read`、`code.semantics`、`events`（拒绝可选权限时 grep / files / diagnostics-file 仍可用；buffers / lines / 光标词 grep 会提示授权 `editor.read`，文档符号提示授权 `code.semantics`，`events` 用于记录 buffers 的最近使用顺序）→ **Reload**，然后加下面的映射。从 0.1.0 升级到 0.2.0 时 IDE 会就三项新的可选权限逐项询问。
+
 ### 从源码安装
 
 ```sh

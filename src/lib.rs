@@ -66,24 +66,44 @@ fn launch_of(id: &str) -> Result<(Mode, Launch), Error> {
     Ok(mapped)
 }
 
-/// 宿主 `Error` 折进 [`SnapErr`]（`Denied` 单独识别给授权指引，其余包 `Other`）；
-/// host 通道（problems / open_editors）不返回 SnapErr，统一经这里进入 [`data_error`]。
+/// 宿主 `Error` 折进 [`SnapErr`]（`Denied` 载荷是能力 id 时单独识别给授权
+/// 指引，其余包 `Other`）；host 通道（problems / open_editors）不返回 SnapErr，
+/// 统一经这里进入 [`data_error`]。
 fn snap_err_of(e: Error) -> SnapErr {
     match e {
-        Error::Denied(c) => SnapErr::Denied(c),
+        // 能力 id（如 editor.read）→ 授权指引；非能力载荷（如受限项目的
+        // "project is not trusted"）包 Other，由 data_error 给专属文案（M1）
+        Error::Denied(c) if is_capability_id(&c) => SnapErr::Denied(c),
         other => SnapErr::Other(other),
     }
 }
 
+/// true：载荷形如能力 id `^[a-z][a-z0-9.]*$`（如 `editor.read`）；含空格等
+/// 的描述文案（如 "project is not trusted"）不算。
+/// - `s`: `Error::Denied` 的载荷
+fn is_capability_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    // 首字符必须是小写字母
+    if !matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.')
+}
+
 /// 取数失败的统一文案映射：未授权给可操作的授权指引，无编辑器给聚焦提示，
-/// 其余原样透传。
+/// 受限项目给信任指引，其余原样透传。
 /// - `e`: 快照或宿主桥的错误
 /// - 返回：可直接展示的中文文案（`SessionExtra.init_error`）
 fn data_error(e: SnapErr) -> String {
     match e {
         SnapErr::Denied(c) => format!("需要授权 {c}：Settings › Plugins › Vim Picker"),
         SnapErr::NoEditor => "需要先聚焦一个编辑器".into(),
-        SnapErr::Other(e) => format!("获取数据失败：{e}"),
+        SnapErr::Other(e) => match e {
+            // 受限项目（未信任）：非能力问题，引导信任项目而非去 Settings
+            // 找不存在的权限（M1）
+            Error::Denied(_) => "当前项目处于受限模式，信任项目后可用".into(),
+            other => format!("获取数据失败：{other}"),
+        },
     }
 }
 
@@ -335,7 +355,11 @@ impl VimPicker {
             Launch::Buffers => match bridge.open_editors() {
                 // MRU 排序（设计稿 §9.2）：按 editor-focused 事件记录的最近使用
                 // 顺序排、当前文件最后；表读不到 / 未授权时退回标签页顺序
-                Ok(list) => extra.open_editors = crate::mru::sort_editors(list, &crate::mru::load(&bridge)),
+                //（load Err 按空表处理，只影响排序，L1）
+                Ok(list) => {
+                    let mru = crate::mru::load(&bridge).unwrap_or_default();
+                    extra.open_editors = crate::mru::sort_editors(list, &mru);
+                }
                 Err(e) => extra.init_error = Some(data_error(snap_err_of(e))),
             },
             Launch::Lines => match crate::editor::snapshot(inv, root) {
@@ -444,19 +468,24 @@ impl Plugin for VimPicker {
     }
 
     /// 宿主事件批：只关心编辑器焦点切换——把聚焦文件的绝对路径记进 MRU 表
-    /// （storage 持久化，实例被回收后可重建）。写失败 / 无变化都静默。
+    /// （storage 持久化，实例被回收后可重建）。整批一次读、有变化一次写
+    /// （L2）；读失败整批不写（L1）。写失败 / 无变化都静默。
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
-        for event in events {
-            if let Event::EditorFocused(Some(path)) = event {
-                // owned 句柄只被借用（bridge 存活期内）
-                let project = ctx.project();
-                let bridge = RealHost { project: project.as_ref() };
-                let mut list = crate::mru::load(&bridge);
-                if crate::mru::touch(&mut list, path) {
-                    crate::mru::save(&bridge, &list);
-                }
-            }
+        // 先收集本批的焦点路径（None / 其他事件跳过），再交给 mru::record_batch
+        let paths: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::EditorFocused(Some(path)) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
         }
+        // owned 句柄只被借用（bridge 存活期内）；storage 通道不需要项目句柄
+        let project = ctx.project();
+        let bridge = RealHost { project: project.as_ref() };
+        crate::mru::record_batch(&bridge, &paths);
     }
 }
 
@@ -515,3 +544,58 @@ impl Views for VimPicker {
 }
 
 register_plugin!(VimPicker, views);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_err_of_keeps_capability_denials_and_wraps_rest() {
+        // 能力 id 的 Denied → Denied（授权指引）；非能力载荷（受限项目）与其余
+        // 错误 → Other（M1）
+        assert!(
+            matches!(snap_err_of(Error::Denied("editor.read".into())), SnapErr::Denied(c) if c == "editor.read"),
+            "能力 id 载荷应进 Denied"
+        );
+        assert!(
+            matches!(snap_err_of(Error::Denied("code.semantics".into())), SnapErr::Denied(c) if c == "code.semantics"),
+            "能力 id 载荷应进 Denied"
+        );
+        assert!(
+            matches!(snap_err_of(Error::Denied("project is not trusted".into())), SnapErr::Other(Error::Denied(_))),
+            "含空格的载荷不是能力 id"
+        );
+        assert!(matches!(snap_err_of(Error::Cancelled), SnapErr::Other(Error::Cancelled)));
+        assert!(matches!(snap_err_of(Error::NotFound("x".into())), SnapErr::Other(Error::NotFound(_))));
+        assert!(matches!(snap_err_of(Error::Invalid("x".into())), SnapErr::Other(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn is_capability_id_follows_host_pattern() {
+        // `^[a-z][a-z0-9.]*$`：能力 id 形态逐位核对
+        assert!(is_capability_id("editor.read"));
+        assert!(is_capability_id("code.semantics"));
+        assert!(is_capability_id("a"));
+        assert!(is_capability_id("v2.read"));
+        assert!(!is_capability_id("project is not trusted"), "含空格");
+        assert!(!is_capability_id(""), "空串");
+        assert!(!is_capability_id("1abc"), "数字开头");
+        assert!(!is_capability_id("Editor.read"), "大写开头");
+        assert!(!is_capability_id("read-me"), "连字符不在字符集内");
+    }
+
+    #[test]
+    fn data_error_maps_each_class() {
+        // 四类文案：授权指引 / 聚焦提示 / 受限模式（M1）/ 其余透传
+        assert_eq!(
+            data_error(SnapErr::Denied("editor.read".into())),
+            "需要授权 editor.read：Settings › Plugins › Vim Picker"
+        );
+        assert_eq!(data_error(SnapErr::NoEditor), "需要先聚焦一个编辑器");
+        assert_eq!(data_error(SnapErr::Other(Error::Denied("project is not trusted".into()))), "当前项目处于受限模式，信任项目后可用");
+        // lsp_document_symbols 的 Cancelled / Invalid / NotFound → 获取数据失败
+        assert_eq!(data_error(SnapErr::Other(Error::Cancelled)), "获取数据失败：cancelled");
+        assert_eq!(data_error(SnapErr::Other(Error::Invalid("bad path".into()))), "获取数据失败：invalid: bad path");
+        assert_eq!(data_error(SnapErr::Other(Error::NotFound("no lsp".into()))), "获取数据失败：not found: no lsp");
+    }
+}

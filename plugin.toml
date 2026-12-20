@@ -25,7 +25,7 @@ required = ["project.read", "storage"]
 # editor.read 可选：撤权时 grep-word / lines 降级为提示、buffers 报授权指引，
 # grep / files / diagnostics-file（只取编辑器 path）不受影响
 # code.semantics 可选：撤权时文档符号模式报授权指引（第二档）
-# events 可选：撤权时 MRU 表不更新，buffers 退回标签页顺序
+# events 可选：撤权时 MRU 表不更新，buffers 保持标签页顺序（当前文件仍排最后）
 optional = ["editor.read", "code.semantics", "events"]
 
 [capabilities.reasons]

@@ -2570,6 +2570,42 @@ mod tests {
         assert_eq!(*bridge.document_calls.borrow(), 1, "cursor 走 document 实时内容");
     }
 
+    #[test]
+    fn resume_doc_symbols_replays_results_and_refetches_live_document() {
+        // docsymbols 会话 resume（R6）：set_resuming 后 initial_messages 为
+        // [Init{resume:true}, Results]（重放上次结果、不重算）；set_resuming
+        // 清实时缓存，恢复后的 cursor 重新取实时文档
+        let bridge = FakeBridge::new(TextSearch::default())
+            .with_document("a.rs", Document { version: 1, text: "fn one() {}\nfn two() {}\n".into() });
+        let mut session = doc_session(vec![
+            symbol("one", "function", "/project/a.rs", 0, 0),
+            symbol("two", "function", "/project/a.rs", 1, 0),
+        ]);
+        session.handle(Inbound::Query { q: String::new(), seq: 3 }, &bridge);
+        session.handle(Inbound::Cursor { id: "/project/a.rs:1:0".into() }, &bridge);
+        assert_eq!(session.active_id.as_deref(), Some("/project/a.rs:1:0"));
+        // 同路径二次 cursor 走 live_lines 缓存，不再调宿主
+        session.handle(Inbound::Cursor { id: "/project/a.rs:1:0".into() }, &bridge);
+        assert_eq!(*bridge.document_calls.borrow(), 1, "缓存复用不调宿主");
+        // resume：重放 [Init{resume:true}, Results]
+        session.set_resuming();
+        let out = session.initial_messages(&bridge);
+        assert_eq!(out.len(), 2, "init + results，实际 {out:?}");
+        assert!(
+            matches!(out.first(), Some(Outbound::Init { resume: true, mode: Mode::DocSymbols, .. })),
+            "实际 {out:?}"
+        );
+        let Some(Outbound::Results { seq, mode, items, .. }) = out.last() else {
+            panic!("应有重放的 results，实际 {out:?}");
+        };
+        assert_eq!((*seq, *mode), (3, Mode::DocSymbols), "重放用会话当前 seq");
+        let names: Vec<&str> = items.iter().map(|i| i.text.as_deref().unwrap()).collect();
+        assert_eq!(names, vec!["one", "two"], "重放空查询的全部符号（大纲顺序）");
+        // 恢复后 cursor 重新取实时文档（set_resuming 已清 live_lines）
+        session.handle(Inbound::Cursor { id: "/project/a.rs:1:0".into() }, &bridge);
+        assert_eq!(*bridge.document_calls.borrow(), 2, "resume 后 cursor 重新取实时文档");
+    }
+
 
     #[test]
     fn grep_whole_word_pushes_to_host_and_local_regex() {
